@@ -18,6 +18,7 @@ from ksp_control.domain.constellation import Body, Orbit
 from ksp_control.domain.model import GameScene, GameSnapshot, LedgerEvent, ResourceSample
 from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
+from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract
 from ksp_control.domain.tourism import (
     ContractStatus,
     EngineState,
@@ -983,6 +984,383 @@ class ConstellationGamePort(ABC):
 
         Returns:
             The power, in metres; 0 when unknown.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release any connection held by the adapter."""
+
+
+class SatelliteGamePort(ABC):
+    """What the satellite positioning mission needs from the game.
+
+    Covers the space center side (satellite contracts, alarms, launching)
+    and the flight side: the ascent controls shared with the tourist
+    flights, the orbit of the active vessel and maneuver nodes with all
+    three components. Commands act on the active vessel.
+    """
+
+    # ---------------------------------------------------------- space center
+
+    @abstractmethod
+    def funds(self) -> float:
+        """Return the current funds balance.
+
+        Returns:
+            Funds.
+        """
+
+    @abstractmethod
+    def read_satellite_contracts(self) -> list[SatelliteContract]:
+        """Read the satellite positioning contracts on offer and accepted.
+
+        Returns:
+            The contracts, with their target orbits when they could be read.
+
+        Raises:
+            GameUnavailableError: When the game cannot be read.
+        """
+
+    @abstractmethod
+    def accept_contract(self, contract_id: str) -> None:
+        """Accept an offered contract (returns without checking).
+
+        Args:
+            contract_id: Identifier from ``read_satellite_contracts``.
+        """
+
+    @abstractmethod
+    def contract_status(self, contract_id: str) -> ContractStatus:
+        """Read the status of a contract seen earlier.
+
+        Args:
+            contract_id: Identifier from ``read_satellite_contracts``.
+
+        Returns:
+            Its current status.
+        """
+
+    @abstractmethod
+    def read_alarms(self) -> list[GameAlarm]:
+        """Read the alarms of the game's alarm clock.
+
+        Returns:
+            Every alarm, with the game seconds until it goes off.
+        """
+
+    @abstractmethod
+    def vessel_names(self) -> list[str]:
+        """List every vessel of the game.
+
+        Returns:
+            Their names.
+        """
+
+    @abstractmethod
+    def ut(self) -> float:
+        """Read the universal time.
+
+        Returns:
+            Seconds since the start of the game.
+        """
+
+    @abstractmethod
+    def body_rotation(self, body: str) -> BodyRotation:
+        """Read how a body turns now (works in any scene).
+
+        Args:
+            body: Its name.
+
+        Returns:
+            Its rotation angle and speed, radius and gravitational
+            parameter, with the universal time of the reading.
+        """
+
+    @abstractmethod
+    def launch(self, craft: str, crew: list[str], name: str | None = None) -> str:
+        """Launch a VAB craft from the launch pad.
+
+        Blocks until the flight scene is loaded and the vessel is on the pad.
+
+        Args:
+            craft: Craft name as shown in the VAB.
+            crew: Kerbals to board (empty for a probe).
+            name: Name to give the vessel on the pad.
+
+        Returns:
+            The name of the launched vessel.
+        """
+
+    @abstractmethod
+    def launch_site(self) -> tuple[float, float]:
+        """Read where the active vessel stands.
+
+        Returns:
+            Its latitude and longitude, in degrees.
+        """
+
+    # ---------------------------------------------------------------- flight
+
+    @abstractmethod
+    def read_flight(self) -> FlightTelemetry | None:
+        """Read the active vessel.
+
+        Returns:
+            Its telemetry, or ``None`` when there is no active vessel.
+        """
+
+    @abstractmethod
+    def read_engines(self) -> list[EngineState]:
+        """Read the engines of the active vessel.
+
+        Returns:
+            One entry per engine.
+        """
+
+    @abstractmethod
+    def last_engine_stage(self) -> int | None:
+        """Lowest stage number that ignites an engine of the active vessel.
+
+        Stages below it hold no engine (the probe's own separation, say)
+        and are never activated automatically.
+
+        Returns:
+            The stage, or ``None`` when no engine is staged.
+        """
+
+    @abstractmethod
+    def has_control(self) -> bool:
+        """Tell whether the active vessel can be controlled.
+
+        Returns:
+            False when neither a pilot nor a probe core is in command.
+        """
+
+    @abstractmethod
+    def stage(self) -> None:
+        """Activate the next stage (like pressing space)."""
+
+    @abstractmethod
+    def set_throttle(self, value: float) -> None:
+        """Set the main throttle.
+
+        Args:
+            value: Between 0 and 1.
+        """
+
+    @abstractmethod
+    def point(self, pitch: float, heading: float) -> None:
+        """Hold a pitch and heading with the autopilot.
+
+        Args:
+            pitch: Degrees above the horizon.
+            heading: Compass degrees.
+        """
+
+    @abstractmethod
+    def set_rcs(self, on: bool) -> None:
+        """Switch the reaction control system on or off.
+
+        Args:
+            on: True to let the autopilot use the RCS thrusters.
+        """
+
+    @abstractmethod
+    def release_controls(self) -> None:
+        """Disengage the autopilot and leave the throttle at zero."""
+
+    @abstractmethod
+    def warp_to(self, ut: float) -> None:
+        """Time warp until a universal time (blocks).
+
+        Args:
+            ut: Universal time to reach.
+        """
+
+    @abstractmethod
+    def read_propulsion(self) -> Propulsion:
+        """Read what the active vessel can still do with its engines.
+
+        Returns:
+            Thrust, vacuum specific impulse, mass and vacuum delta-v.
+        """
+
+    @abstractmethod
+    def max_rails_warp(self) -> int:
+        """Highest time warp factor the game allows right now.
+
+        Returns:
+            An index into ``RAILS_WARP_RATES`` (0: no warp).
+        """
+
+    @abstractmethod
+    def set_rails_warp(self, factor: int) -> None:
+        """Set the time warp factor (returns at once, unlike ``warp_to``).
+
+        Args:
+            factor: An index into ``RAILS_WARP_RATES`` (0: normal time).
+        """
+
+    @abstractmethod
+    def show_countdown(self, text: str | None) -> None:
+        """Show a line on a panel of the game screen, replacing the last one.
+
+        Never fails: the panel is only a display.
+
+        Args:
+            text: The line, or ``None`` to remove the panel.
+        """
+
+    @abstractmethod
+    def jettison_fairings(self) -> int:
+        """Jettison the fairings of the active vessel that are still on.
+
+        Returns:
+            How many were jettisoned.
+        """
+
+    @abstractmethod
+    def deploy_equipment(self) -> int:
+        """Deploy the solar panels and antennas that are still retracted.
+
+        Returns:
+            How many parts were deployed.
+        """
+
+    # ------------------------------------------------------------- orbital
+
+    @abstractmethod
+    def orbit_elements(self) -> Orbit | None:
+        """Read the orbit of the active vessel as Keplerian elements.
+
+        Returns:
+            The orbit, or ``None`` when it is not a closed one.
+        """
+
+    @abstractmethod
+    def add_maneuver(self, burn: PlannedBurn) -> None:
+        """Add a maneuver node after the existing ones.
+
+        Args:
+            burn: When and what to burn.
+        """
+
+    @abstractmethod
+    def node_orbit(self, index: int = 0) -> Orbit | None:
+        """Read the orbit a maneuver node leads to.
+
+        Args:
+            index: Which node, in order.
+
+        Returns:
+            The orbit after the node, or ``None`` without such a node or
+            when it is not a closed orbit.
+        """
+
+    @abstractmethod
+    def node_soi_change(self, index: int = 0) -> tuple[float, str] | None:
+        """Tell whether the path after a node leaves the body's influence.
+
+        Args:
+            index: Which node, in order.
+
+        Returns:
+            Universal time of the change and the name of the body whose
+            influence comes next, or ``None`` when the path stays.
+        """
+
+    @abstractmethod
+    def node_remaining_dv(self) -> float | None:
+        """Read the delta-v still to burn for the first maneuver node.
+
+        Returns:
+            The remaining delta-v, in m/s, or ``None`` without a node.
+        """
+
+    @abstractmethod
+    def aim_at_node(self) -> None:
+        """Point the vessel along the burn of the first maneuver node."""
+
+    @abstractmethod
+    def remove_nodes(self) -> None:
+        """Delete every maneuver node of the active vessel."""
+
+    @abstractmethod
+    def pointing_error(self) -> float:
+        """Angle between where the autopilot aims and where the nose points.
+
+        Returns:
+            Degrees.
+        """
+
+    @abstractmethod
+    def set_alarm(self, ut: float, title: str, description: str) -> None:
+        """Create a game alarm linked to the active vessel.
+
+        When it goes off the game pauses, plays the alarm sound and shows
+        the message, so a player who is not watching does not miss it.
+
+        Args:
+            ut: Universal time when it goes off.
+            title: Its title.
+            description: What it is about.
+        """
+
+    @abstractmethod
+    def remove_alarms(self, title_prefix: str) -> int:
+        """Delete the game alarms whose titles start with a text.
+
+        Args:
+            title_prefix: Start of the titles.
+
+        Returns:
+            How many were deleted.
+        """
+
+    # ------------------------------------------------------------- waiting
+
+    @abstractmethod
+    def scene(self) -> GameScene:
+        """Read the current game scene.
+
+        Returns:
+            The scene; ``UNKNOWN`` while a building is open or the game is
+            loading.
+        """
+
+    @abstractmethod
+    def active_vessel(self) -> str | None:
+        """Name the vessel the player flies.
+
+        Returns:
+            Its name, or ``None`` outside the flight scene.
+        """
+
+    @abstractmethod
+    def switch_to(self, vessel: str) -> None:
+        """Make a vessel the active one, from any scene, and wait for it.
+
+        Args:
+            vessel: Its name.
+
+        Raises:
+            GameUnavailableError: When the game does not switch.
+        """
+
+    @abstractmethod
+    def paused(self) -> bool:
+        """Tell whether the game is paused (an alarm pauses it).
+
+        Returns:
+            True while paused.
+        """
+
+    @abstractmethod
+    def show(self, notice: Notice) -> None:
+        """Show a message on the game screen (never fails).
+
+        Args:
+            notice: The message.
         """
 
     @abstractmethod

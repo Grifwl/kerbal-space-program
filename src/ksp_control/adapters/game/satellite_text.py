@@ -1,0 +1,66 @@
+"""Read the target orbit of a satellite contract from its text.
+
+kRPC only exposes contract objectives as display text. The orbit objective
+of a satellite contract carries the orbit in its notes (checked on a
+Spanish KSP 1.12; the Spanish localization even labels the inclination in
+"metros")::
+
+    Especificaciones de la Órbita:
+    Apoapsis: 10,568,990 metros
+    Periapsis: 9,937,672 metros
+    Inclinación: 5.4 metros
+
+    Longitud del Nodo Ascendente: 107.1 grados
+
+Angles are rounded to a tenth of a degree, far finer than what the game
+tolerates (see ``domain.satellite``). The argument of periapsis is not in
+the text; the game only checks it on orbits more eccentric than the
+mission flies.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ksp_control.adapters.game.contract_text import parse_number
+from ksp_control.domain.satellite import TargetOrbit
+
+# The value of a "<label>: <number> <unit>" line.
+_LINE = re.compile(r"^(?P<label>[^:]+):\s*(?P<value>-?\d[\d.,\s  ]*)")
+
+
+def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
+    """Read the orbit out of the notes of a satellite contract objective.
+
+    Labels are recognised in Spanish and English by a key word: apoapsis,
+    periapsis, inclination ("inclin"), and the ascending node ("nodo" /
+    "node").
+
+    Args:
+        notes: Notes of the orbit objective.
+
+    Returns:
+        The orbit, or ``None`` when one of the four values is missing.
+    """
+    values: dict[str, float] = {}
+    for raw in (notes or "").splitlines():
+        match = _LINE.match(raw.strip())
+        if match is None:
+            continue
+        label = match["label"].casefold()
+        try:
+            value = parse_number(match["value"].strip())
+        except ValueError:
+            continue
+        if "apoap" in label:
+            values["apoapsis"] = value
+        elif "periap" in label:
+            values["periapsis"] = value
+        elif "inclin" in label:
+            values["inclination"] = value
+        elif "nodo" in label or "node" in label:
+            values["node"] = value
+    if len(values) < 4:
+        return None
+    return TargetOrbit(values["apoapsis"], values["periapsis"], values["inclination"],
+                       values["node"])

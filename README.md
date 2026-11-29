@@ -530,6 +530,105 @@ be its own command part, and it needs fuel for the insertion and for
 coming down. Tested in a simulated game (6 probes at the Mun: gaps
 60 ± 0.4 degrees, periods within 0.015 s); not yet flown in KSP.
 
+## Satellite positioning
+
+`ksp-satellite` flies a "position a satellite in a specific orbit"
+contract around Kerbin: the one already accepted, or (only when none is
+pending) the best paid offer, which it accepts.
+
+```powershell
+.venv\Scripts\ksp-satellite --craft "Sonda v1" --dry-run
+.venv\Scripts\ksp-satellite --craft "Sonda v1"
+```
+
+**The orbit.** The contract text gives the apoapsis, periapsis,
+inclination and longitude of the ascending node (LAN), but not the
+argument of periapsis, which says where the periapsis lies inside the
+plane. KSP 1.12 only checks it on orbits more eccentric than 0.05 (read
+in `FinePrint.Utilities.VesselUtilities.VesselAtOrbit`), so the script
+leaves those contracts aside and puts the periapsis wherever it comes
+cheapest on the others. Nothing is read from or written to the save
+files.
+
+**The steps.**
+
+1. **Launch window**: the plane of the target orbit passes over the launch
+   pad twice per rotation of Kerbin. The craft is launched, renamed
+   `Sonda <invented name>` (different from every other vessel,
+   `--vessel-prefix`), and waits on the pad until the pad is under the
+   plane, with a countdown on the game screen and in the terminal. Time
+   warp runs fast at first and slows down as the moment nears, and the
+   last 10 seconds run in normal time. It then climbs on the heading of the plane, corrected
+   for the speed Kerbin's rotation already gives it. This saves almost the
+   whole plane change (216 m/s for a 5.4 degree orbit from an equatorial
+   one). `--no-launch-window` launches east at once.
+2. **Parking orbit**: gravity turn driven by the apoapsis, air limits and
+   staging as in the orbital tourist flights, circular orbit at `--orbit`
+   (80 km). The turn defaults to `--turn-shape 0.6`, flatter than the
+   proportional one, which cost 979 m/s of circularization on the first
+   flight. Above the atmosphere the fairings are jettisoned and the RCS
+   is switched on (off during the climb, to save monopropellant; on for
+   aiming every burn in space; `--no-rcs` never); in orbit the solar
+   panels and antennas are deployed. Stages below the last one that
+   ignites an engine are never activated.
+3. **Plane change**: at the node where the parking orbit crosses the
+   target plane, a burn turns the velocity into it (usually a few m/s
+   after a launch window). The orbit KSP predicts after the node is checked
+   against the target plane before burning.
+4. **Raise apoapsis**: a prograde burn, at the first moment after the
+   plane change, puts the far side of the orbit at the target apoapsis.
+5. **Raise periapsis**: at that apoapsis, a prograde burn puts the near
+   side at the target periapsis.
+
+Both burns stop as soon as the real orbit reaches the target altitude.
+High contract orbits can lie within reach of the Mun's sphere of
+influence, so before the apoapsis burn both burns are planned as nodes and
+KSP's prediction is read: the transfer must not meet the Mun before the
+periapsis burn, and the final orbit should not meet it either. The
+transfer waits whole laps of the parking orbit until both are clear
+(`--max-encounter-laps`, 20); failing that, it takes the first lap whose
+final orbit only meets the Mun an hour or more after the last burn (the
+contract completes after ten seconds in the orbit) and warns that the Mun
+will pull the satellite away later.
+
+After each burn the log shows the orbit and its deviation from the target
+as the game measures it (Pe and Ap relative to their mean, inclination over
+90°, LAN over 360°; the contract's tolerance is not in its text, 7% on the
+one seen in game). The log is also appended to `data/ksp-satellite.log`
+(`--log-file`), to look at a flight afterwards.
+
+**Burns and alarms.** A burn due within `--alarm-threshold` minutes of
+game time (default 60) is executed at once, with time warp. A later one,
+and the ones after it, are left as maneuver nodes, each with a game alarm
+`--alarm-lead` minutes (5) before its burn that pauses the game, rings and
+shows its message, so you do not miss it. The script then waits while you
+play, and when the alarm time comes it executes the burn itself (planning
+it again from the real orbit):
+
+- with the probe active, it goes ahead as soon as you unpause the game;
+- from the space center or the tracking station, it switches to the probe;
+- while you fly another vessel, or are in a building or an editor, it
+  takes nothing from you: it warns on screen and in the log every 30 s
+  until you switch to the probe or go to the space center.
+
+`--no-wait` stops instead once the nodes and alarms are set, for you to
+execute them (by hand or with MechJeb's "execute next node"). With an
+80 km parking orbit the first burns usually come within the hour; the last
+one, half an orbit later, is hours away.
+
+Game alarms going off before the probe would be in orbit (the launch
+window plus `--alarm-margin` minutes) stop the script before it accepts or
+launches anything. Ctrl+C before the lift-off (during the countdown too)
+calls the launch off and leaves the vessel on the pad; afterwards the
+climb or burn under way is finished and the remaining burns are left as
+nodes with alarms (also while waiting for an alarm). A second Ctrl+C stops
+at once.
+
+**The craft.** A probe core with power, the parts the contract asks for
+(an antenna, a power source...), and enough delta-v: for a 10,000 km orbit,
+about 1,200 m/s after the parking orbit. Tested in a simulated game; not
+yet flown in KSP.
+
 ## Architecture
 
 ```
@@ -541,21 +640,24 @@ src/ksp_control/
 │   ├── part_tests.py    Part test requirements, flight plan, speed governor
 │   ├── tourism.py       Tourism contract choice and missions, pilot turns,
 │   │                    ascent rules, orbital mechanics
-│   └── constellation.py Relay ring plan, resonant orbit, transfers, Kepler
-│                        propagation, slots and probe names
+│   ├── constellation.py Relay ring plan, resonant orbit, transfers, Kepler
+│   │                    propagation, slots and probe names
+│   └── satellite.py     Satellite contracts, plane change, transfer, launch window
 ├── application/         Use cases + ports
 │   ├── ports.py         GameTelemetryPort, EconomyRepositoryPort, FleetPort,
 │   │                    PartTestGamePort, TourismGamePort, ConstellationGamePort,
-│   │                    VesselDesignsPort
+│   │                    SatelliteGamePort, VesselDesignsPort
 │   ├── economy_monitor.py
 │   ├── vessel_recovery.py
 │   ├── part_test_assistant.py
 │   ├── tourism_flight.py      Flies a suborbital hop or an orbit, and lands
 │   ├── tourism_campaign.py    Contracts -> launch -> flight -> recovery loop
-│   └── relay_constellation.py Carrier -> resonant orbit -> release -> one probe per lap
+│   ├── relay_constellation.py Carrier -> resonant orbit -> release -> one probe per lap
+│   ├── satellite_flight.py    Flies a probe to a parking orbit, executes node burns
+│   └── satellite_mission.py   Contract -> window -> launch -> burns or nodes + alarms
 ├── adapters/
-│   ├── game/            kRPC telemetry, fleet, part tests, tourism and constellation;
-│   │                    contract text parsing; simulated telemetry
+│   ├── game/            kRPC telemetry, fleet, part tests, tourism, constellation and
+│   │                    satellites; contract text parsing; simulated telemetry
 │   ├── names.py         Invented people's names (Faker) for vessels
 │   ├── persistence/     sqlite_repository.py, json_vessel_designs.py
 │   ├── polling.py       Background loop (driving adapter)

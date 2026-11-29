@@ -27,6 +27,7 @@ ksp-recover = "ksp_control.entrypoints.recover_vessels:main"
 ksp-part-tests = "ksp_control.entrypoints.part_tests:main"
 ksp-tourism = "ksp_control.entrypoints.tourism:main"
 ksp-constellation = "ksp_control.entrypoints.constellation:main"
+ksp-satellite = "ksp_control.entrypoints.satellite:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
