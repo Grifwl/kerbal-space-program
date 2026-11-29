@@ -22,6 +22,12 @@ say where it should be.
 While it waits for the launch window, a countdown runs on the game screen
 and in the terminal (time warp slows down as the moment nears).
 
+Run again for a contract already accepted whose probe is in orbit (after
+closing the game while it waited, or after flying a burn by hand), it
+carries on with that probe from its orbit instead of launching another:
+it plans what is left (plane change, apoapsis, periapsis) and trims the
+apsides to within 1% of the contract's.
+
 Ctrl+C asks it to stop at the next safe point: before the lift-off (the
 countdown included) it calls the launch off, leaving the vessel on the
 pad; afterwards (also while waiting for an alarm) it finishes the climb
@@ -46,12 +52,13 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import TextIO
 
 from ksp_control.adapters.game.krpc_connection import KrpcEndpoint
+from ksp_control.adapters.countdown_line import CountdownLine
 from ksp_control.adapters.game.krpc_satellite import KrpcSatelliteGame
 from ksp_control.adapters.interrupt import TwoStepInterrupt
 from ksp_control.adapters.names import person_names
+from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
 from ksp_control.adapters.persistence.json_vessel_designs import JsonVesselDesigns
 from ksp_control.application.ports import GameUnavailableError
 from ksp_control.application.satellite_flight import SatelliteFlightDirector, SatelliteFlightError
@@ -63,7 +70,7 @@ from ksp_control.application.satellite_mission import (
     SatelliteMission,
 )
 from ksp_control.domain.constellation import format_duration
-from ksp_control.domain.satellite import format_countdown
+from ksp_control.domain.tourism import ContractStatus
 from ksp_control.domain.tourism import FlightProfile
 
 logger = logging.getLogger("ksp_control.satellite")
@@ -90,6 +97,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--designs", default="data/vessel-designs.json",
                         help="File where the craft of each renamed vessel is recorded, so the "
                              "economy monitor adds up the flights of one design.")
+    parser.add_argument("--missions", default="data/satellite-missions.json",
+                        help="File where the probe launched for each contract is recorded, so "
+                             "a later run resumes exactly that probe.")
     parser.add_argument("--orbit", type=float, default=80_000.0,
                         help="Altitude of the circular parking orbit in metres; must be above "
                              "70,000 (default: 80,000).")
@@ -213,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         wait=not args.no_wait,
     )
     mission = SatelliteMission(game, director, options, person_name=person_names(),
-                               designs=JsonVesselDesigns(args.designs))
+                               designs=JsonVesselDesigns(args.designs),
+                               missions=JsonSatelliteMissions(args.missions))
     try:
         if args.dry_run:
             print(format_preview(mission.preview()))
@@ -249,51 +260,6 @@ def main(argv: list[str] | None = None) -> int:
         game.close()
 
 
-class CountdownLine:
-    """One terminal line that shows the launch countdown, updated in place.
-
-    Responsibilities: rewrite the same line (carriage return, no new line)
-    while the director waits for the launch window, and end it with a new
-    line when the wait is over, so the log goes on below it.
-
-    Usage notes: pass an instance as the director's ``on_countdown``. Log
-    messages written during the wait would land on the same line; the
-    director writes none then.
-    """
-
-    def __init__(self, stream: TextIO | None = None) -> None:
-        """Prepare the line.
-
-        Args:
-            stream: Where to write; ``None`` uses the standard error, like
-                the log.
-        """
-        self._stream = stream
-        self._last = ""
-
-    def __call__(self, remaining: float, rate: int) -> None:
-        """Show the time left, or close the line when it is 0.
-
-        Args:
-            remaining: Game seconds left; 0 or less ends the countdown.
-            rate: Time warp rate (1 = normal time).
-        """
-        stream = self._stream or sys.stderr
-        if remaining <= 0:
-            if self._last:
-                stream.write("\n")
-                stream.flush()
-                self._last = ""
-            return
-        warp = f"   (time warp {rate:,}x)" if rate > 1 else ""
-        text = f"Waiting for the launch window: {format_countdown(remaining)}{warp}"
-        if text != self._last:
-            # Pad with spaces so a shorter line hides the end of a longer one.
-            stream.write("\r" + text.ljust(max(len(text), len(self._last))))
-            stream.flush()
-            self._last = text
-
-
 def format_preview(preview: MissionPreview) -> str:
     """Render what the mission would do.
 
@@ -306,6 +272,8 @@ def format_preview(preview: MissionPreview) -> str:
     lines = [f"Satellite contracts: {len(preview.contracts)}"]
     for contract in preview.contracts:
         chosen = "  <- would fly" if contract is preview.contract else ""
+        if contract.moves is not None and contract.status is not ContractStatus.ACTIVE:
+            chosen = f"  (moves {contract.moves}: see below)"
         lines.append(f"  [{contract.status.value}, {contract.body or 'unknown body'}] "
                      f"{contract.title} - {contract.reward:,.0f} funds{chosen}")
         if contract.target is not None:
@@ -315,6 +283,13 @@ def format_preview(preview: MissionPreview) -> str:
     if preview.contract is None:
         lines.append("Nothing to fly.")
         return "\n".join(lines)
+    if preview.probe is not None:
+        lines.append(f"{preview.probe} is already in orbit for this contract: it would be "
+                     "resumed from its orbit (no launch)")
+        return "\n".join(lines)
+    if preview.moves:
+        lines.append("Offers to move a vessel:")
+        lines.extend(f"  - {note}" for note in preview.moves)
     if preview.window is not None:
         window = preview.window
         lines.append(f"Launch window in {format_duration(window.ut - preview.now)} "

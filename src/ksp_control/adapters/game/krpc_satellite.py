@@ -31,42 +31,27 @@ from __future__ import annotations
 import logging
 import math
 import re
-import time
 from typing import Any
 
 from ksp_control.adapters.game.krpc_connection import (
     RECOVERABLE_ERRORS,
     KrpcEndpoint,
     is_connection_problem,
-    read_scene,
-    show_notice,
 )
-from ksp_control.adapters.game.krpc_tourism import KrpcTourismGame, _enum_name, _total_funds
+from ksp_control.adapters.game.krpc_tourism import (
+    KrpcTourismGame,
+    _enum_name,
+    _to_orbit,
+    _total_funds,
+)
 from ksp_control.adapters.game.satellite_text import parse_orbit_text
-from ksp_control.application.ports import GameUnavailableError, Notice, SatelliteGamePort
+from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.domain.constellation import Orbit
-from ksp_control.domain.model import GameScene
-from ksp_control.domain.satellite import (
-    SATELLITE_CONTRACT_TYPE,
-    BodyRotation,
-    PlannedBurn,
-    SatelliteContract,
-)
+from ksp_control.domain.constellation import Orbit
+from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, SatelliteContract
 from ksp_control.domain.tourism import ContractStatus
 
 logger = logging.getLogger(__name__)
-
-# Real seconds a switch to another vessel may take (loading the flight
-# scene), and to let the vessel settle once it is shown.
-SWITCH_TIMEOUT = 180.0
-SETTLE_AFTER_SWITCH = 3.0
-
-# Size of the countdown panel, and how far its centre sits below the top
-# edge of the screen, in pixels.
-PANEL_WIDTH = 420.0
-PANEL_HEIGHT = 44.0
-PANEL_TOP = 110.0
-
 
 class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
     """Reads satellite contracts and flies a probe to their orbit.
@@ -89,8 +74,6 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
             client_name: Name shown in the kRPC server window in KSP.
         """
         super().__init__(endpoint, client_name)
-        # The countdown panel on the game screen and its text, once made.
-        self._panel: tuple[Any, Any] | None = None
 
     # ---------------------------------------------------------- space center
 
@@ -108,6 +91,7 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
             if not remotes:
                 return []
             bodies = list(space_center.bodies)
+            vessels = [str(v.name) for v in space_center.vessels]
             result = []
             for remote in remotes:
                 contract_id = str(getattr(remote, "_object_id", id(remote)))
@@ -132,132 +116,37 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
                     body=body,
                     target=target,
                     objectives=objectives,
+                    moves=_name_in(str(remote.title), vessels),
                 ))
             return result
 
         return self._call(read)
 
-    def vessel_names(self) -> list[str]:
-        """List every vessel of the game.
-
-        Returns:
-            Their names.
-        """
-        return self._call(lambda conn: [str(v.name) for v in conn.space_center.vessels])
-
-    def ut(self) -> float:
-        """Read the universal time.
-
-        Returns:
-            Seconds since the start of the game.
-        """
-        return self._call(lambda conn: float(conn.space_center.ut))
-
-    def body_rotation(self, body: str) -> BodyRotation:
-        """Read how a body turns now.
+    def orbiting_vessels(self, body: str, prefix: str) -> dict[str, Orbit]:
+        """The vessels in orbit around a body whose names start with a text.
 
         Args:
-            body: Its name.
+            body: The body.
+            prefix: Start of the names.
 
         Returns:
-            The rotation.
+            Name -> orbit.
         """
-        def read(conn: Any) -> BodyRotation:
-            space_center = conn.space_center
-            remote = space_center.bodies[body]
-            return BodyRotation(
-                ut=float(space_center.ut),
-                rotation_angle=float(remote.rotation_angle),
-                rotational_speed=float(remote.rotational_speed),
-                radius=float(remote.equatorial_radius),
-                mu=float(remote.gravitational_parameter),
-            )
+        def read(conn: Any) -> dict[str, Orbit]:
+            found = {}
+            for vessel in conn.space_center.vessels:
+                name = str(vessel.name)
+                if not name.startswith(prefix) or _enum_name(vessel.situation) != "orbiting":
+                    continue
+                orbit = vessel.orbit
+                if str(orbit.body.name) != body:
+                    continue
+                elements = _to_orbit(orbit)
+                if elements is not None:
+                    found[name] = elements
+            return found
 
         return self._call(read)
-
-    def launch_site(self) -> tuple[float, float]:
-        """Read where the active vessel stands.
-
-        Returns:
-            Latitude and longitude, in degrees.
-        """
-        def read(conn: Any) -> tuple[float, float]:
-            vessel = conn.space_center.active_vessel
-            flight = vessel.flight(vessel.orbit.body.reference_frame)
-            return float(flight.latitude), float(flight.longitude)
-
-        return self._call(read)
-
-    # ---------------------------------------------------------------- flight
-
-    def max_rails_warp(self) -> int:
-        """Highest time warp factor the game allows right now.
-
-        Returns:
-            The factor.
-        """
-        return self._call(lambda conn: int(conn.space_center.maximum_rails_warp_factor))
-
-    def set_rails_warp(self, factor: int) -> None:
-        """Set the time warp factor.
-
-        Args:
-            factor: 0 (normal time) to 7.
-        """
-        def write(conn: Any) -> None:
-            conn.space_center.rails_warp_factor = int(factor)
-
-        self._call(write)
-
-    def show_countdown(self, text: str | None) -> None:
-        """Show a line on a panel at the top of the game screen.
-
-        The panel is made on first use and its text replaced afterwards,
-        so a countdown updates in place instead of piling up messages.
-
-        Args:
-            text: The line, or ``None`` to remove the panel.
-        """
-        def act(conn: Any) -> None:
-            if text is None:
-                if self._panel is not None:
-                    self._panel[0].remove()
-                    self._panel = None
-                return
-            if self._panel is None:
-                canvas = conn.ui.stock_canvas
-                screen = canvas.rect_transform.size
-                panel = canvas.add_panel()
-                # Remembered at once, so a failure while setting it up
-                # still lets the next call (or ``close``) remove it.
-                self._panel = (panel, None)
-                panel.rect_transform.size = (PANEL_WIDTH, PANEL_HEIGHT)
-                # Positions are measured from the centre of the screen:
-                # just under the top edge, clear of the time warp gauge.
-                panel.rect_transform.position = (0.0, screen[1] / 2.0 - PANEL_TOP)
-                label = panel.add_text("")
-                label.rect_transform.size = (PANEL_WIDTH - 10, PANEL_HEIGHT - 6)
-                label.alignment = conn.ui.TextAnchor.middle_center
-                label.size = 20
-                # kRPC colours are RGBA tuples (a ColorRGBA struct).
-                label.color = (1.0, 1.0, 1.0, 1.0)
-                self._panel = (panel, label)
-            if self._panel[1] is not None:
-                self._panel[1].content = text
-
-        try:
-            self._call(act)
-        except Exception as error:  # noqa: BLE001 - a display must never stop a flight
-            logger.debug("Countdown not shown: %s", error)
-            if isinstance(error, GameUnavailableError):
-                self._panel = None
-
-    def close(self) -> None:
-        """Remove the countdown panel, if any, and close the connection."""
-        if self._panel is not None and self._conn is not None:
-            self.show_countdown(None)
-        self._panel = None
-        super().close()
 
     def last_engine_stage(self) -> int | None:
         """Lowest stage that ignites an engine of the active vessel.
@@ -317,27 +206,6 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
         return int(self._call(act))
 
     # ------------------------------------------------------------- orbital
-
-    def orbit_elements(self) -> Orbit | None:
-        """Read the orbit of the active vessel.
-
-        Returns:
-            The orbit, or ``None`` when it is not closed.
-        """
-        return self._call(lambda conn: _to_orbit(conn.space_center.active_vessel.orbit))
-
-    def add_maneuver(self, burn: PlannedBurn) -> None:
-        """Add a maneuver node after the existing ones.
-
-        Args:
-            burn: When and what to burn.
-        """
-        def act(conn: Any) -> None:
-            conn.space_center.active_vessel.control.add_node(
-                float(burn.ut), prograde=float(burn.prograde), normal=float(burn.normal),
-                radial=float(burn.radial))
-
-        self._call(act)
 
     def node_orbit(self, index: int = 0) -> Orbit | None:
         """Read the orbit after a maneuver node.
@@ -428,86 +296,6 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
 
         return int(self._call(act))
 
-    # ------------------------------------------------------------- waiting
-
-    def scene(self) -> GameScene:
-        """Read the current game scene.
-
-        Returns:
-            The scene.
-        """
-        return self._call(read_scene)
-
-    def active_vessel(self) -> str | None:
-        """Name the vessel the player flies.
-
-        Returns:
-            Its name, or ``None`` outside the flight scene.
-        """
-        def read(conn: Any) -> str | None:
-            if read_scene(conn) is not GameScene.FLIGHT:
-                return None
-            vessel = conn.space_center.active_vessel
-            return None if vessel is None else str(vessel.name)
-
-        return self._call(read)
-
-    def switch_to(self, vessel: str) -> None:
-        """Make a vessel the active one, from any scene, and wait for it.
-
-        Args:
-            vessel: Its name.
-
-        Raises:
-            GameUnavailableError: When there is no such vessel or the switch
-                does not happen in time.
-        """
-        def start(conn: Any) -> None:
-            space_center = conn.space_center
-            remote = next((v for v in space_center.vessels if str(v.name) == vessel), None)
-            if remote is None:
-                raise GameUnavailableError(f"no vessel named {vessel}")
-            if read_scene(conn) is GameScene.FLIGHT and space_center.active_vessel == remote:
-                return
-            # The countdown panel lives on the scene being left.
-            self._panel = None
-            space_center.active_vessel = remote
-
-        self._call(start)
-        end = time.monotonic() + SWITCH_TIMEOUT
-        while time.monotonic() < end:
-            try:
-                ready = self._call(lambda conn: read_scene(conn) is GameScene.FLIGHT
-                                   and conn.space_center.active_vessel is not None
-                                   and str(conn.space_center.active_vessel.name) == vessel
-                                   and not conn.space_center.active_vessel.packed)
-            except GameUnavailableError:
-                ready = False  # the scene is loading
-            if ready:
-                time.sleep(SETTLE_AFTER_SWITCH)
-                return
-            time.sleep(1.0)
-        raise GameUnavailableError(f"the game did not switch to {vessel}")
-
-    def paused(self) -> bool:
-        """Tell whether the game is paused.
-
-        Returns:
-            True while paused.
-        """
-        return self._call(lambda conn: bool(conn.krpc.paused))
-
-    def show(self, notice: Notice) -> None:
-        """Show a message on the game screen; never fails.
-
-        Args:
-            notice: The message.
-        """
-        try:
-            self._call(lambda conn: show_notice(conn, notice))
-        except GameUnavailableError as error:
-            logger.debug("Message not shown: %s", error)
-
 
 def _notes(parameter: Any) -> str | None:
     """Read the notes of a contract objective.
@@ -528,6 +316,24 @@ def _notes(parameter: Any) -> str | None:
         return None
 
 
+def _name_in(title: str, names: list[str]) -> str | None:
+    """Find the vessel a contract title names ("Posiciona Sonda X en...").
+
+    A new satellite's title says "el satélite"; a contract to move a vessel
+    already in space names it. Whole words only, the longest name first.
+
+    Args:
+        title: The contract title.
+        names: Names of the vessels of the game.
+
+    Returns:
+        The vessel's name, or ``None``.
+    """
+    found = [name for name in names if len(name) >= 3
+             and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", title)]
+    return max(found, key=len) if found else None
+
+
 def _body_in(title: str, bodies: list[str]) -> str | None:
     """Find the body a contract text is about.
 
@@ -545,28 +351,3 @@ def _body_in(title: str, bodies: list[str]) -> str | None:
     found = [name for name in bodies
              if re.search(rf"\b{re.escape(name)}\b", title, flags=re.IGNORECASE)]
     return max(found, key=len) if found else None
-
-
-def _to_orbit(orbit: Any) -> Orbit | None:
-    """Turn a remote orbit into Keplerian elements.
-
-    Args:
-        orbit: Remote ``Orbit``.
-
-    Returns:
-        The orbit, or ``None`` for an escape trajectory.
-    """
-    eccentricity = float(orbit.eccentricity)
-    semi_major_axis = float(orbit.semi_major_axis)
-    if eccentricity >= 1.0 or semi_major_axis <= 0:
-        return None
-    return Orbit(
-        mu=float(orbit.body.gravitational_parameter),
-        semi_major_axis=semi_major_axis,
-        eccentricity=eccentricity,
-        inclination=float(orbit.inclination),
-        longitude_of_ascending_node=float(orbit.longitude_of_ascending_node),
-        argument_of_periapsis=float(orbit.argument_of_periapsis),
-        mean_anomaly_at_epoch=float(orbit.mean_anomaly_at_epoch),
-        epoch=float(orbit.epoch),
-    )

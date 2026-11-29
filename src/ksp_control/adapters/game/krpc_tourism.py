@@ -41,9 +41,25 @@ from ksp_control.adapters.game.krpc_connection import (
     connect,
     is_connection_problem,
     read_scene,
+    show_notice,
 )
-from ksp_control.application.ports import GameUnavailableError, TourismGamePort
+from ksp_control.application.ports import (
+    EvaState,
+    GameUnavailableError,
+    Notice,
+    RelativeState,
+    RescuePort,
+    TourismGamePort,
+)
+from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.model import GameScene
+from ksp_control.domain.rescue import (
+    RESCUE_CONTRACT_TYPE,
+    RescueContract,
+    is_low_orbit,
+    kerbal_in,
+)
+from ksp_control.domain.satellite import BodyRotation, PlannedBurn
 from ksp_control.domain.tourism import (
     ContractStatus,
     EngineState,
@@ -68,6 +84,17 @@ VERTICAL_PITCH = 89.5
 # Seconds between two readings of the part temperatures: two calls per
 # part, and temperatures change slowly.
 HEAT_INTERVAL = 1.0
+
+# Real seconds a switch to another vessel may take (loading the flight
+# scene), and to let the vessel settle once it is shown.
+SWITCH_TIMEOUT = 180.0
+SETTLE_AFTER_SWITCH = 3.0
+
+# Size of the countdown panel, and how far its centre sits below the top
+# edge of the screen, in pixels.
+PANEL_WIDTH = 420.0
+PANEL_HEIGHT = 44.0
+PANEL_TOP = 110.0
 
 
 def craft_file_name(craft: str, available: list[str]) -> str | None:
@@ -121,7 +148,7 @@ def _total_funds(parameters: list[Any]) -> float:
     return total
 
 
-class KrpcTourismGame(TourismGamePort):
+class KrpcTourismGame(TourismGamePort, RescuePort):
     """Reads tourism contracts and the roster, launches and flies the craft.
 
     Responsibilities: translate remote contracts and kerbals into domain
@@ -155,6 +182,10 @@ class KrpcTourismGame(TourismGamePort):
         self._max_temperatures: dict[Any, tuple[float, float]] = {}
         # (monotonic time, heat ratio) of the last temperature reading.
         self._heat: tuple[float, float] = (float("-inf"), 0.0)
+        # The countdown panel on the game screen and its text, once made.
+        self._panel: tuple[Any, Any] | None = None
+        # Remote vessels kept by name (a kerbal on EVA; see _find_vessel).
+        self._vessels_seen: dict[str, Any] = {}
 
     # ---------------------------------------------------------- space center
 
@@ -710,10 +741,496 @@ class KrpcTourismGame(TourismGamePort):
         """
         return self._call(lambda conn: float(conn.space_center.active_vessel.auto_pilot.error))
 
+    # ---------------------------------------------------- shared with others
+
+    def vessel_names(self) -> list[str]:
+        """List every vessel of the game.
+
+        Returns:
+            Their names.
+        """
+        return self._call(lambda conn: [str(v.name) for v in conn.space_center.vessels])
+
+    def ut(self) -> float:
+        """Read the universal time.
+
+        Returns:
+            Seconds since the start of the game.
+        """
+        return self._call(lambda conn: float(conn.space_center.ut))
+
+    def body_rotation(self, body: str) -> BodyRotation:
+        """Read how a body turns now.
+
+        Args:
+            body: Its name.
+
+        Returns:
+            The rotation.
+        """
+        def read(conn: Any) -> BodyRotation:
+            space_center = conn.space_center
+            remote = space_center.bodies[body]
+            return BodyRotation(
+                ut=float(space_center.ut),
+                rotation_angle=float(remote.rotation_angle),
+                rotational_speed=float(remote.rotational_speed),
+                radius=float(remote.equatorial_radius),
+                mu=float(remote.gravitational_parameter),
+            )
+
+        return self._call(read)
+
+    def launch_site(self) -> tuple[float, float]:
+        """Read where the active vessel stands.
+
+        Returns:
+            Latitude and longitude, in degrees.
+        """
+        def read(conn: Any) -> tuple[float, float]:
+            vessel = conn.space_center.active_vessel
+            flight = vessel.flight(vessel.orbit.body.reference_frame)
+            return float(flight.latitude), float(flight.longitude)
+
+        return self._call(read)
+
+    # ---------------------------------------------------------------- flight
+
+    def max_rails_warp(self) -> int:
+        """Highest time warp factor the game allows right now.
+
+        Returns:
+            The factor.
+        """
+        return self._call(lambda conn: int(conn.space_center.maximum_rails_warp_factor))
+
+    def set_rails_warp(self, factor: int) -> None:
+        """Set the time warp factor.
+
+        Args:
+            factor: 0 (normal time) to 7.
+        """
+        def write(conn: Any) -> None:
+            conn.space_center.rails_warp_factor = int(factor)
+
+        self._call(write)
+
+    def show_countdown(self, text: str | None) -> None:
+        """Show a line on a panel at the top of the game screen.
+
+        The panel is made on first use and its text replaced afterwards,
+        so a countdown updates in place instead of piling up messages.
+
+        Args:
+            text: The line, or ``None`` to remove the panel.
+        """
+        def act(conn: Any) -> None:
+            if text is None:
+                if self._panel is not None:
+                    self._panel[0].remove()
+                    self._panel = None
+                return
+            if self._panel is None:
+                canvas = conn.ui.stock_canvas
+                screen = canvas.rect_transform.size
+                panel = canvas.add_panel()
+                # Remembered at once, so a failure while setting it up
+                # still lets the next call (or ``close``) remove it.
+                self._panel = (panel, None)
+                panel.rect_transform.size = (PANEL_WIDTH, PANEL_HEIGHT)
+                # Positions are measured from the centre of the screen:
+                # just under the top edge, clear of the time warp gauge.
+                panel.rect_transform.position = (0.0, screen[1] / 2.0 - PANEL_TOP)
+                label = panel.add_text("")
+                label.rect_transform.size = (PANEL_WIDTH - 10, PANEL_HEIGHT - 6)
+                label.alignment = conn.ui.TextAnchor.middle_center
+                label.size = 20
+                # kRPC colours are RGBA tuples (a ColorRGBA struct).
+                label.color = (1.0, 1.0, 1.0, 1.0)
+                self._panel = (panel, label)
+            if self._panel[1] is not None:
+                self._panel[1].content = text
+
+        try:
+            self._call(act)
+        except Exception as error:  # noqa: BLE001 - a display must never stop a flight
+            logger.debug("Countdown not shown: %s", error)
+            if isinstance(error, GameUnavailableError):
+                self._panel = None
+
+    def orbit_elements(self) -> Orbit | None:
+        """Read the orbit of the active vessel.
+
+        Returns:
+            The orbit, or ``None`` when it is not closed.
+        """
+        return self._call(lambda conn: _to_orbit(conn.space_center.active_vessel.orbit))
+
+    def add_maneuver(self, burn: PlannedBurn) -> None:
+        """Add a maneuver node after the existing ones.
+
+        Args:
+            burn: When and what to burn.
+        """
+        def act(conn: Any) -> None:
+            conn.space_center.active_vessel.control.add_node(
+                float(burn.ut), prograde=float(burn.prograde), normal=float(burn.normal),
+                radial=float(burn.radial))
+
+        self._call(act)
+
+
+    # ------------------------------------------------------------- waiting
+
+    def scene(self) -> GameScene:
+        """Read the current game scene.
+
+        Returns:
+            The scene.
+        """
+        return self._call(read_scene)
+
+    def active_vessel(self) -> str | None:
+        """Name the vessel the player flies.
+
+        Returns:
+            Its name, or ``None`` outside the flight scene.
+        """
+        def read(conn: Any) -> str | None:
+            if read_scene(conn) is not GameScene.FLIGHT:
+                return None
+            vessel = conn.space_center.active_vessel
+            return None if vessel is None else str(vessel.name)
+
+        return self._call(read)
+
+    def switch_to(self, vessel: str) -> None:
+        """Make a vessel the active one, from any scene, and wait for it.
+
+        Args:
+            vessel: Its name.
+
+        Raises:
+            GameUnavailableError: When there is no such vessel or the switch
+                does not happen in time.
+        """
+        def start(conn: Any) -> None:
+            space_center = conn.space_center
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                raise GameUnavailableError(f"no vessel named {vessel}")
+            if read_scene(conn) is GameScene.FLIGHT and space_center.active_vessel == remote:
+                return
+            # The countdown panel lives on the scene being left.
+            self._panel = None
+            space_center.active_vessel = remote
+
+        self._call(start)
+        end = time.monotonic() + SWITCH_TIMEOUT
+        while time.monotonic() < end:
+            try:
+                ready = self._call(lambda conn: read_scene(conn) is GameScene.FLIGHT
+                                   and conn.space_center.active_vessel is not None
+                                   and str(conn.space_center.active_vessel.name) == vessel
+                                   and not conn.space_center.active_vessel.packed)
+            except GameUnavailableError:
+                ready = False  # the scene is loading
+            if ready:
+                time.sleep(SETTLE_AFTER_SWITCH)
+                return
+            time.sleep(1.0)
+        raise GameUnavailableError(f"the game did not switch to {vessel}")
+
+    def paused(self) -> bool:
+        """Tell whether the game is paused.
+
+        Returns:
+            True while paused.
+        """
+        return self._call(lambda conn: bool(conn.krpc.paused))
+
+    def show(self, notice: Notice) -> None:
+        """Show a message on the game screen; never fails.
+
+        Args:
+            notice: The message.
+        """
+        try:
+            self._call(lambda conn: show_notice(conn, notice))
+        except GameUnavailableError as error:
+            logger.debug("Message not shown: %s", error)
+
+    # ---------------------------------------------------------------- rescue
+
+    def read_rescue_contracts(self) -> list[RescueContract]:
+        """Read the rescue contracts on offer and accepted.
+
+        Returns:
+            The contracts whose stranded kerbal could be named.
+        """
+        def read(conn: Any) -> list[RescueContract]:
+            manager = conn.space_center.contract_manager
+            bodies = list(conn.space_center.bodies)
+            result = []
+            for remote in [*manager.offered_contracts, *manager.active_contracts]:
+                if str(remote.type) != RESCUE_CONTRACT_TYPE:
+                    continue
+                parameters = list(remote.parameters)
+                titles = [str(p.title) for p in parameters]
+                synopsis = str(remote.synopsis)
+                kerbal = next((name for name in map(kerbal_in, [*titles, synopsis]) if name),
+                              None)
+                if kerbal is None:
+                    continue  # recovering a part, not a kerbal
+                contract_id = str(getattr(remote, "_object_id", id(remote)))
+                self._contracts[contract_id] = remote
+                result.append(RescueContract(
+                    contract_id=contract_id,
+                    title=str(remote.title),
+                    status=ContractStatus.from_name(_enum_name(remote.state)),
+                    reward=(float(remote.funds_advance) + float(remote.funds_completion)
+                            + _total_funds(parameters)),
+                    kerbal=kerbal,
+                    body=next((b for b in bodies
+                               if re.search(rf"\b{re.escape(b)}\b", f"{remote.title} {synopsis}")),
+                              None),
+                    low_orbit=is_low_orbit(synopsis),
+                    picked_up=bool(parameters and parameters[0].completed),
+                    advance=float(remote.funds_advance),
+                ))
+            return result
+
+        return self._call(read)
+
+    def rescue_vessel(self, kerbal: str) -> str | None:
+        """Name the vessel a kerbal is in.
+
+        Args:
+            kerbal: Full name.
+
+        Returns:
+            The vessel's name, or ``None``.
+        """
+        def read(conn: Any) -> str | None:
+            for vessel in conn.space_center.vessels:
+                if any(str(member.name) == kerbal for member in vessel.crew):
+                    return str(vessel.name)
+            return None
+
+        return self._call(read)
+
+    def vessel_orbit(self, vessel: str) -> Orbit | None:
+        """Read the orbit of any vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The orbit, or ``None``.
+        """
+        def read(conn: Any) -> Orbit | None:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            return None if remote is None else _to_orbit(remote.orbit)
+
+        return self._call(read)
+
+    def crew(self, vessel: str) -> list[str]:
+        """Read who is aboard a vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The names aboard (empty without such a vessel).
+        """
+        def read(conn: Any) -> list[str]:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            return [] if remote is None else [str(member.name) for member in remote.crew]
+
+        return self._call(read)
+
+    def relative_state(self, vessel: str) -> RelativeState | None:
+        """Where another vessel is and how it moves, from the active vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            Position and velocity differences in the body's non-rotating
+            frame, or ``None`` without such a vessel.
+        """
+        def read(conn: Any) -> RelativeState | None:
+            active = conn.space_center.active_vessel
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return None
+            frame = active.orbit.body.non_rotating_reference_frame
+            here, there = active.position(frame), remote.position(frame)
+            speed_here, speed_there = active.velocity(frame), remote.velocity(frame)
+            return RelativeState(
+                position=tuple(b - a for a, b in zip(here, there)),
+                velocity=tuple(b - a for a, b in zip(speed_here, speed_there)),
+            )
+
+        return self._call(read)
+
+    def point_along(self, direction: tuple[float, float, float]) -> None:
+        """Point the active vessel along a direction of the non-rotating frame.
+
+        Args:
+            direction: The direction.
+        """
+        def write(conn: Any) -> None:
+            vessel = conn.space_center.active_vessel
+            autopilot = vessel.auto_pilot
+            # Frame first, then target (see ``point``).
+            autopilot.reference_frame = vessel.orbit.body.non_rotating_reference_frame
+            autopilot.target_direction = tuple(float(c) for c in direction)
+            autopilot.engaged = True
+
+        self._call(write)
+
+    def go_eva(self, kerbal: str) -> str:
+        """Send a kerbal out on EVA; the game switches to it.
+
+        Args:
+            kerbal: Full name.
+
+        Returns:
+            The EVA vessel's name.
+        """
+        def act(conn: Any) -> str:
+            for vessel in conn.space_center.vessels:
+                for member in vessel.crew:
+                    if str(member.name) == kerbal:
+                        eva = member.eva()
+                        # Kept: once unloaded (far away) the kerbal drops out
+                        # of ``SpaceCenter.vessels``.
+                        self._vessels_seen[str(eva.name)] = eva
+                        return str(eva.name)
+            raise GameUnavailableError(f"{kerbal} is in no vessel")
+
+        return self._call(act)
+
+    def eva_state(self, vessel: str) -> EvaState | None:
+        """Read the active kerbal on EVA and the part it is heading for.
+
+        Args:
+            vessel: The vessel to board.
+
+        Returns:
+            The state in the kerbal's frame, or ``None``.
+        """
+        def read(conn: Any) -> EvaState | None:
+            space_center = conn.space_center
+            kerbal = space_center.active_vessel
+            home = _find_vessel(conn, vessel, self._vessels_seen)
+            if kerbal is None or home is None or home == kerbal:
+                return None
+            # ``Part.available_seats`` read 0 for a Mk1 crew cabin with one of
+            # its two seats free (seen in game): count the seats instead. A
+            # command pod comes first: it surely has a hatch.
+            free = [p for p in home.parts.all if int(p.crew_capacity) > len(list(p.crew))]
+            seat = next((p for p in free if _is_command(p)), free[0] if free else None)
+            if seat is None:
+                return None
+            frame = kerbal.reference_frame
+            inertial = home.orbit.body.non_rotating_reference_frame
+            low, high = seat.bounding_box(seat.reference_frame)
+            # The part's own frame has its y axis along the part: the side
+            # is in x and z.
+            radius = max(abs(low[0]), abs(high[0]), abs(low[2]), abs(high[2]))
+            relative = tuple(a - b for a, b in zip(kerbal.velocity(inertial),
+                                                   home.velocity(inertial)))
+            return EvaState(
+                part_center=tuple(seat.position(frame)),
+                part_axis=tuple(seat.direction(frame)),
+                part_radius=float(radius),
+                velocity=tuple(space_center.transform_direction(relative, inertial, frame)),
+                at_hatch=kerbal.control.airlock is not None,
+            )
+
+        return self._call(read)
+
+    def set_jetpack(self, on: bool) -> None:
+        """Deploy or stow the jetpack of the active kerbal.
+
+        Args:
+            on: True to deploy it.
+        """
+        def write(conn: Any) -> None:
+            conn.space_center.active_vessel.control.rcs = bool(on)
+
+        self._call(write)
+
+    def release_ladder(self) -> None:
+        """Let the active kerbal go of the ladder it holds, if any."""
+        def act(conn: Any) -> None:
+            control = conn.space_center.active_vessel.control
+            if control.ladder is not None:
+                control.release_ladder()
+
+        self._call(act)
+
+    def free_command_seat(self, vessel: str) -> str | None:
+        """Make room in the vessel's command pod for a kerbal to board.
+
+        Args:
+            vessel: The vessel.
+
+        Returns:
+            The pod's title, or ``None``.
+        """
+        def act(conn: Any) -> str | None:
+            home = _find_vessel(conn, vessel, self._vessels_seen)
+            if home is None:
+                return None
+            parts = [p for p in home.parts.all if int(p.crew_capacity) > 0]
+            pods = [p for p in parts if _is_command(p)]
+            for pod in pods:
+                if int(pod.crew_capacity) > len(list(pod.crew)):
+                    return str(pod.title)
+            for pod in pods:
+                elsewhere = next((p for p in parts if not _is_command(p)
+                                  and int(p.crew_capacity) > len(list(p.crew))), None)
+                if elsewhere is None or not list(pod.crew):
+                    continue
+                member = list(pod.crew)[0]
+                conn.space_center.transfer_crew(member, elsewhere)
+                logger.info("%s moves from %s to %s to free a seat by the hatch",
+                            member.name, pod.title, elsewhere.title)
+                return str(pod.title)
+            return None
+
+        return self._call(act)
+
+    def translate(self, right: float, forward: float, up: float) -> None:
+        """Set the translation controls of the active vessel.
+
+        Args:
+            right: -1 to 1.
+            forward: -1 to 1.
+            up: -1 to 1.
+        """
+        def write(conn: Any) -> None:
+            control = conn.space_center.active_vessel.control
+            control.right = float(right)
+            control.forward = float(forward)
+            control.up = float(up)
+
+        self._call(write)
+
+    def board(self) -> None:
+        """Climb the active kerbal into the part whose hatch it is at."""
+        self._call(lambda conn: conn.space_center.active_vessel.control.board())
+
     # ------------------------------------------------------------- plumbing
 
     def close(self) -> None:
-        """Close the kRPC connection, if open."""
+        """Remove the countdown panel, if any, and close the kRPC connection."""
+        if self._panel is not None and self._conn is not None:
+            self.show_countdown(None)
+        self._panel = None
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -725,6 +1242,8 @@ class KrpcTourismGame(TourismGamePort):
         self._max_temperatures.clear()
         self._heat = (float("-inf"), 0.0)
         self._chutes = None
+        # Remote object ids are only meaningful within a server session.
+        self._vessels_seen.clear()
 
     def _call(self, action: Any) -> Any:
         """Run an action against the game, translating kRPC errors.
@@ -748,3 +1267,71 @@ class KrpcTourismGame(TourismGamePort):
             # kRPC appends the C# stack trace; the first line is enough.
             message = str(error).splitlines()[0] if str(error) else type(error).__name__
             raise GameUnavailableError(message) from error
+
+
+def _to_orbit(orbit: Any) -> Orbit | None:
+    """Turn a remote orbit into Keplerian elements.
+
+    Args:
+        orbit: Remote ``Orbit``.
+
+    Returns:
+        The orbit, or ``None`` for an escape trajectory.
+    """
+    eccentricity = float(orbit.eccentricity)
+    semi_major_axis = float(orbit.semi_major_axis)
+    if eccentricity >= 1.0 or semi_major_axis <= 0:
+        return None
+    return Orbit(
+        mu=float(orbit.body.gravitational_parameter),
+        semi_major_axis=semi_major_axis,
+        eccentricity=eccentricity,
+        inclination=float(orbit.inclination),
+        longitude_of_ascending_node=float(orbit.longitude_of_ascending_node),
+        argument_of_periapsis=float(orbit.argument_of_periapsis),
+        mean_anomaly_at_epoch=float(orbit.mean_anomaly_at_epoch),
+        epoch=float(orbit.epoch),
+    )
+
+
+def _is_command(part: Any) -> bool:
+    """Whether a part is a crewed command pod (it has a hatch).
+
+    Args:
+        part: Remote part.
+
+    Returns:
+        True for a part with crew seats and a command module.
+    """
+    if int(part.crew_capacity) <= 0:
+        return False
+    return any(str(module.name) == "ModuleCommand" for module in part.modules)
+
+
+def _find_vessel(conn: Any, name: str, seen: dict[str, Any] | None = None) -> Any:
+    """Find a vessel of the game by name.
+
+    ``SpaceCenter.vessels`` leaves out a kerbal on EVA that is not loaded
+    (seen in game, beyond the 2.3 km physics range), though the vessel
+    still exists and can be read. So vessels the adapter got hold of
+    earlier (``seen``: the kerbal sent out on EVA), the targeted one and
+    the active one are looked at too.
+
+    Args:
+        conn: kRPC client.
+        name: Its name.
+        seen: Remote vessels kept by name.
+
+    Returns:
+        The remote vessel, or ``None``.
+    """
+    space_center = conn.space_center
+    found = next((v for v in space_center.vessels if str(v.name) == name), None)
+    if found is not None:
+        return found
+    if seen is not None and name in seen:
+        return seen[name]
+    for extra in (space_center.target_vessel, space_center.active_vessel):
+        if extra is not None and str(extra.name) == name:
+            return extra
+    return None

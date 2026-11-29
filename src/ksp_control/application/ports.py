@@ -18,6 +18,7 @@ from ksp_control.domain.constellation import Body, Orbit
 from ksp_control.domain.model import GameScene, GameSnapshot, LedgerEvent, ResourceSample
 from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
+from ksp_control.domain.rescue import RescueContract
 from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract
 from ksp_control.domain.tourism import (
     ContractStatus,
@@ -991,6 +992,387 @@ class ConstellationGamePort(ABC):
         """Release any connection held by the adapter."""
 
 
+@dataclass(frozen=True)
+class RelativeState:
+    """Where another vessel is, and how it moves, seen from the active vessel.
+
+    Attributes:
+        position: Its position minus the active vessel's, in metres, in an
+            inertial frame centred on the body (axes fixed in space).
+        velocity: Its velocity minus the active vessel's, in m/s, in the
+            same frame.
+    """
+
+    position: tuple[float, float, float]
+    velocity: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class EvaState:
+    """A kerbal on EVA and the part it is heading for, in the kerbal's frame.
+
+    Attributes:
+        part_center: Position of the part with a free seat, relative to the
+            kerbal, in metres.
+        part_axis: Unit vector along that part's axis.
+        part_radius: Distance from the part's axis to its side, in metres
+            (its widest: a pod narrows towards its top).
+        velocity: The kerbal's velocity relative to the vessel it boards,
+            in m/s.
+        at_hatch: Whether the game reports the kerbal at a hatch it can
+            board through.
+    """
+
+    part_center: tuple[float, float, float]
+    part_axis: tuple[float, float, float]
+    part_radius: float
+    velocity: tuple[float, float, float]
+    at_hatch: bool
+
+
+class RescuePort(ABC):
+    """What a tourist flight needs from the game to rescue a stranded kerbal.
+
+    Rescue contracts and the stranded vessels, the launch window (the
+    body's rotation and a countdown with time warp), maneuver nodes with
+    all three components, the relative motion of the pod, and a kerbal on
+    EVA: its jetpack, the hatches and boarding. Commands act on the active
+    vessel, which during the EVA is the kerbal.
+    """
+
+    @abstractmethod
+    def read_rescue_contracts(self) -> list[RescueContract]:
+        """Read the rescue contracts on offer and accepted.
+
+        Returns:
+            The contracts whose stranded kerbal could be named.
+        """
+
+    @abstractmethod
+    def rescue_vessel(self, kerbal: str) -> str | None:
+        """Name the vessel a kerbal is in.
+
+        Args:
+            kerbal: Full name.
+
+        Returns:
+            The vessel's name, or ``None`` when no vessel holds the kerbal
+            (the pod appears when the contract is accepted).
+        """
+
+    @abstractmethod
+    def vessel_orbit(self, vessel: str) -> Orbit | None:
+        """Read the orbit of any vessel, loaded or not.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The orbit, or ``None`` when there is no such vessel or it is not
+            on a closed orbit.
+        """
+
+    @abstractmethod
+    def crew(self, vessel: str) -> list[str]:
+        """Read who is aboard a vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The names of the kerbals aboard (empty when there is no such
+            vessel).
+        """
+
+    @abstractmethod
+    def ut(self) -> float:
+        """Read the universal time.
+
+        Returns:
+            Seconds since the start of the game.
+        """
+
+    @abstractmethod
+    def body_rotation(self, body: str) -> BodyRotation:
+        """Read how a body turns now (works in any scene).
+
+        Args:
+            body: Its name.
+
+        Returns:
+            Its rotation, radius and gravitational parameter.
+        """
+
+    @abstractmethod
+    def launch_site(self) -> tuple[float, float]:
+        """Read where the active vessel stands.
+
+        Returns:
+            Its latitude and longitude, in degrees.
+        """
+
+    @abstractmethod
+    def max_rails_warp(self) -> int:
+        """Highest time warp factor the game allows right now.
+
+        Returns:
+            An index into ``RAILS_WARP_RATES``.
+        """
+
+    @abstractmethod
+    def set_rails_warp(self, factor: int) -> None:
+        """Set the time warp factor (returns at once).
+
+        Args:
+            factor: An index into ``RAILS_WARP_RATES`` (0: normal time).
+        """
+
+    @abstractmethod
+    def show_countdown(self, text: str | None) -> None:
+        """Show a line on a panel of the game screen (never fails).
+
+        Args:
+            text: The line, or ``None`` to remove the panel.
+        """
+
+    @abstractmethod
+    def orbit_elements(self) -> Orbit | None:
+        """Read the orbit of the active vessel.
+
+        Returns:
+            The orbit, or ``None`` when it is not closed.
+        """
+
+    @abstractmethod
+    def add_maneuver(self, burn: PlannedBurn) -> None:
+        """Add a maneuver node after the existing ones.
+
+        Args:
+            burn: When and what to burn.
+        """
+
+    @abstractmethod
+    def read_propulsion(self) -> Propulsion:
+        """Read what the active vessel can still do with its engines.
+
+        Returns:
+            Thrust, vacuum specific impulse, mass and vacuum delta-v.
+        """
+
+    @abstractmethod
+    def relative_state(self, vessel: str) -> RelativeState | None:
+        """Where another vessel is and how it moves, from the active vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The relative state, or ``None`` when there is no such vessel.
+        """
+
+    @abstractmethod
+    def point_along(self, direction: tuple[float, float, float]) -> None:
+        """Point the active vessel along a direction, with the autopilot.
+
+        Args:
+            direction: In the inertial frame of ``RelativeState``.
+        """
+
+    @abstractmethod
+    def set_throttle(self, value: float) -> None:
+        """Set the main throttle of the active vessel.
+
+        Args:
+            value: Between 0 and 1.
+        """
+
+    @abstractmethod
+    def pointing_error(self) -> float:
+        """Angle between where the autopilot aims and where the nose points.
+
+        Returns:
+            Degrees.
+        """
+
+    @abstractmethod
+    def release_controls(self) -> None:
+        """Disengage the autopilot and leave the throttle at zero."""
+
+    @abstractmethod
+    def go_eva(self, kerbal: str) -> str:
+        """Send a kerbal out of its vessel on EVA; the game switches to it.
+
+        Args:
+            kerbal: Full name.
+
+        Returns:
+            The name of the EVA vessel (the kerbal).
+
+        Raises:
+            GameUnavailableError: When the game refuses (no free hatch...).
+        """
+
+    @abstractmethod
+    def eva_state(self, vessel: str) -> EvaState | None:
+        """Read the active kerbal on EVA and the vessel it is to board.
+
+        Args:
+            vessel: The vessel to board.
+
+        Returns:
+            The state, or ``None`` when the active vessel is not a kerbal on
+            EVA or the vessel has no free seat.
+        """
+
+    @abstractmethod
+    def set_jetpack(self, on: bool) -> None:
+        """Deploy or stow the jetpack of the active kerbal on EVA.
+
+        Args:
+            on: True to deploy it.
+        """
+
+    @abstractmethod
+    def release_ladder(self) -> None:
+        """Let the active kerbal on EVA go of the ladder it holds, if any.
+
+        A kerbal leaving a pod climbs out onto its ladder, where the jetpack
+        cannot be deployed.
+        """
+
+    @abstractmethod
+    def free_command_seat(self, vessel: str) -> str | None:
+        """Make room in the vessel's command pod for a kerbal to board.
+
+        A command pod has a hatch; a crew cabin may not. When the pod is
+        full and another part has a free seat, one of the pod's crew moves
+        there.
+
+        Args:
+            vessel: The vessel (loaded).
+
+        Returns:
+            The title of the command pod with a free seat, or ``None`` when
+            none could be freed.
+        """
+
+    @abstractmethod
+    def set_rcs(self, on: bool) -> None:
+        """Switch the RCS of the active vessel on or off.
+
+        Args:
+            on: True to switch it on.
+        """
+
+    @abstractmethod
+    def translate(self, right: float, forward: float, up: float) -> None:
+        """Set the translation controls of the active vessel (or kerbal).
+
+        Args:
+            right: -1 to 1.
+            forward: -1 to 1.
+            up: -1 to 1.
+        """
+
+    @abstractmethod
+    def board(self) -> None:
+        """Climb the active kerbal into the part whose hatch it is at.
+
+        Raises:
+            GameUnavailableError: When it is not at a hatch or there is no
+                free seat.
+        """
+
+    @abstractmethod
+    def active_vessel(self) -> str | None:
+        """Name the active vessel.
+
+        Returns:
+            Its name, or ``None`` outside the flight scene.
+        """
+
+    @abstractmethod
+    def switch_to(self, vessel: str) -> None:
+        """Make a vessel the active one and wait for it.
+
+        Args:
+            vessel: Its name.
+        """
+
+    @abstractmethod
+    def show(self, notice: Notice) -> None:
+        """Show a message on the game screen (never fails).
+
+        Args:
+            notice: The message.
+        """
+
+
+class SatelliteMissionsPort(ABC):
+    """Remembers which probe was launched for which satellite contract.
+
+    Contracts are identified by a key made from the orbit they ask for
+    (``satellite.contract_key``): kRPC gives them no identifier that
+    survives a restart of the game.
+    """
+
+    @abstractmethod
+    def vessel_for(self, key: str) -> str | None:
+        """Read the probe launched for a contract.
+
+        Args:
+            key: The contract's key.
+
+        Returns:
+            The probe's name, or ``None``.
+        """
+
+    @abstractmethod
+    def vessels(self) -> dict[str, str]:
+        """Read every recorded contract and its probe.
+
+        Returns:
+            Contract key -> probe name.
+        """
+
+    @abstractmethod
+    def record(self, key: str, vessel: str) -> None:
+        """Remember the probe of a contract (never fails).
+
+        Args:
+            key: The contract's key.
+            vessel: The probe's name.
+        """
+
+    @abstractmethod
+    def forget(self, key: str) -> None:
+        """Drop the record of a contract, if any (never fails).
+
+        Args:
+            key: The contract's key.
+        """
+
+    @abstractmethod
+    def delta_v(self, vessel: str) -> float | None:
+        """Read the delta-v a probe had the last time the script flew it.
+
+        Args:
+            vessel: The probe's name.
+
+        Returns:
+            The delta-v, in m/s, or ``None`` when unknown.
+        """
+
+    @abstractmethod
+    def record_delta_v(self, vessel: str, delta_v: float) -> None:
+        """Remember the delta-v a probe has left (never fails).
+
+        Args:
+            vessel: The probe's name.
+            delta_v: Its vacuum delta-v, in m/s.
+        """
+
+
 class SatelliteGamePort(ABC):
     """What the satellite positioning mission needs from the game.
 
@@ -1024,6 +1406,14 @@ class SatelliteGamePort(ABC):
     @abstractmethod
     def accept_contract(self, contract_id: str) -> None:
         """Accept an offered contract (returns without checking).
+
+        Args:
+            contract_id: Identifier from ``read_satellite_contracts``.
+        """
+
+    @abstractmethod
+    def decline_contract(self, contract_id: str) -> None:
+        """Decline an offered contract (it costs reputation).
 
         Args:
             contract_id: Identifier from ``read_satellite_contracts``.
@@ -1074,6 +1464,18 @@ class SatelliteGamePort(ABC):
         Returns:
             Its rotation angle and speed, radius and gravitational
             parameter, with the universal time of the reading.
+        """
+
+    @abstractmethod
+    def orbiting_vessels(self, body: str, prefix: str) -> dict[str, Orbit]:
+        """The vessels in orbit around a body whose names start with a text.
+
+        Args:
+            body: The body.
+            prefix: Start of the names (the probes' prefix and a space).
+
+        Returns:
+            Name -> orbit, for each one (in any scene).
         """
 
     @abstractmethod

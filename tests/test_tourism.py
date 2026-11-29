@@ -1433,6 +1433,46 @@ def test_orbital_flight_circularizes_waits_deorbits_and_lands():
     assert report.delta_v_orbit is not None and report.delta_v_orbit > 39.0
 
 
+class _SpeedLog(SimulatedOrbit):
+    """The orbital simulation, noting the fastest speed inside the air."""
+
+    entry_speed: float = 0.0
+    braking_periapsis: float | None = None
+
+    def advance(self, dt: float) -> None:
+        super().advance(dt)
+        if 0 < self.altitude() < 70_000:
+            self.entry_speed = max(self.entry_speed, math.hypot(self.vx, self.vy))
+
+
+def test_braked_reentry_spends_the_spare_fuel_to_enter_slower():
+    """Two burns down: periapsis just above the air, then braking there."""
+    plain = _SpeedLog(core_burn=400.0)
+    _director(plain).fly(Mission.ORBITAL, lambda: True)
+    braked = _SpeedLog(core_burn=400.0)
+    report = _director(braked, brake_periapsis=71_000.0, brake_reserve=30.0).fly(
+        Mission.ORBITAL, lambda: True)
+    assert report.situation == "splashed" and report.reached_orbit
+    # Circularization, lowering the periapsis (small) and the braking burn
+    # (large, everything spare but the reserve).
+    assert len(braked.burns) == 3
+    circularize, lower, braking = braked.burns
+    assert circularize > 0 and -60 < lower < 0 and braking < -200
+    assert braked.entry_speed < plain.entry_speed - 200
+
+
+def test_without_the_fuel_for_braking_the_single_deorbit_burn_is_flown(caplog):
+    caplog.set_level("INFO")
+    # About 140 m/s left in orbit: not enough with a 200 m/s reserve.
+    sim = _SpeedLog(core_burn=160.0)
+    report = _director(sim, brake_periapsis=71_000.0, brake_reserve=200.0,
+                       orbit_delta_v=3_300.0).fly(Mission.ORBITAL, lambda: True)
+    assert report.situation == "splashed" and report.reached_orbit
+    # Circularization and one deorbit burn, as without braking.
+    assert len(sim.burns) == 2 and -60 < sim.burns[1] < 0
+    assert "a single deorbit burn instead" in caplog.text
+
+
 def test_orbital_flight_short_of_delta_v_stays_on_the_pad_if_a_hop_helps_nobody():
     """Nothing is ignited when the flight would reach no destination."""
     sim = SimulatedOrbit(core_burn=60.0)

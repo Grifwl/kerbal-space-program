@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 
@@ -22,6 +22,12 @@ from ksp_control.domain.satellite import (
     RAILS_WARP_RATES,
     RAISE_APOAPSIS,
     RAISE_PERIAPSIS,
+    STEP_DONE,
+    STEP_PERIAPSIS,
+    STEP_PLANE,
+    STEP_TRANSFER,
+    STEP_TRIM,
+    TRIM_APOAPSIS,
     BodyRotation,
     PlannedBurn,
     SatelliteContract,
@@ -29,8 +35,12 @@ from ksp_control.domain.satellite import (
     choose_contract,
     countdown_warp_factor,
     estimate_mission,
+    contract_key,
+    find_probe,
     format_countdown,
+    mission_step,
     orbit_deviation,
+    plan_trim,
     launch_heading,
     launch_window,
     orbit_after,
@@ -267,18 +277,24 @@ class FakeGame(SatelliteGamePort):
     # after that burn at which it meets it).
     final_encounter: tuple[float, float] | None = None
     flip_normal: bool = False
+    declined: list[str] = field(default_factory=list)
     # Where the player is while the mission waits for an alarm.
     current_scene: GameScene = GameScene.FLIGHT
     active: str | None = None
     pause_polls: int = 0
     switches: list[str] = field(default_factory=list)
     notices: list[Notice] = field(default_factory=list)
+    # Vessels already in orbit, by name (for a resumed mission).
+    probes: dict[str, Orbit] = field(default_factory=dict)
 
     def funds(self) -> float: return 1e6
     def read_satellite_contracts(self) -> list[SatelliteContract]: return list(self.contracts)
 
     def accept_contract(self, contract_id: str) -> None:
         self.accepted.append(contract_id)
+
+    def decline_contract(self, contract_id: str) -> None:
+        self.declined.append(contract_id)
 
     def contract_status(self, contract_id: str) -> ContractStatus:
         return ContractStatus.ACTIVE if contract_id in self.accepted else ContractStatus.OFFERED
@@ -296,7 +312,14 @@ class FakeGame(SatelliteGamePort):
         return name
 
     def launch_site(self) -> tuple[float, float]: return (-0.0972, -74.5577)
-    def orbit_elements(self) -> Orbit | None: return self.orbit
+
+    def orbiting_vessels(self, body: str, prefix: str) -> dict[str, Orbit]:
+        return {name: orbit for name, orbit in self.probes.items() if name.startswith(prefix)}
+
+    def orbit_elements(self) -> Orbit | None:
+        if self.orbit is None and self.active in self.probes:
+            return self.probes[self.active]
+        return self.orbit
     def add_maneuver(self, burn: PlannedBurn) -> None: self.nodes.append(burn)
     def remove_nodes(self) -> None: self.nodes.clear()
 
@@ -304,7 +327,7 @@ class FakeGame(SatelliteGamePort):
         burn = self.nodes[index]
         if self.flip_normal:
             burn = PlannedBurn(burn.label, burn.ut, burn.prograde, -burn.normal, burn.radial)
-        return orbit_after(self.orbit, burn)
+        return orbit_after(self.orbit_elements(), burn)
 
     def node_soi_change(self, index: int = 0) -> tuple[float, str] | None:
         burn = self.nodes[index]
@@ -386,7 +409,24 @@ class FakeDirector:
         self.game.now = burn.ut + 30.0
 
 
+class MemoryMissions:
+    """The contract -> probe registry, in memory."""
+
+    def __init__(self, records: dict[str, str] | None = None,
+                 fuel: dict[str, float] | None = None) -> None:
+        self.records = dict(records or {})
+        self.fuel = dict(fuel or {})
+
+    def vessel_for(self, key: str) -> str | None: return self.records.get(key)
+    def vessels(self) -> dict[str, str]: return dict(self.records)
+    def record(self, key: str, vessel: str) -> None: self.records[key] = vessel
+    def forget(self, key: str) -> None: self.records.pop(key, None)
+    def delta_v(self, vessel: str) -> float | None: return self.fuel.get(vessel)
+    def record_delta_v(self, vessel: str, delta_v: float) -> None: self.fuel[vessel] = delta_v
+
+
 def mission(game: FakeGame, director: FakeDirector | None = None, player=None,
+            missions: MemoryMissions | None = None,
             **options) -> tuple[SatelliteMission, FakeDirector]:
     """Build a mission over the fakes.
 
@@ -405,7 +445,7 @@ def mission(game: FakeGame, director: FakeDirector | None = None, player=None,
 
     built = SatelliteMission(game, director, MissionOptions(craft="Sonda v1", **options),
                              person_name=lambda: "Jane Roe", sleep=sleep,
-                             clock=lambda: clock["t"])
+                             clock=lambda: clock["t"], missions=missions)
     return built, director
 
 
@@ -717,6 +757,7 @@ class BurnSim(SatelliteGamePort):
     def funds(self): raise NotImplementedError
     def read_satellite_contracts(self): raise NotImplementedError
     def accept_contract(self, contract_id): raise NotImplementedError
+    def decline_contract(self, contract_id): raise NotImplementedError
     def contract_status(self, contract_id): raise NotImplementedError
     def read_alarms(self): raise NotImplementedError
     def vessel_names(self): raise NotImplementedError
@@ -731,6 +772,7 @@ class BurnSim(SatelliteGamePort):
     def orbit_elements(self): return self.orbit
     def node_orbit(self, index=0): return None
     def node_soi_change(self, index=0): return None
+    def orbiting_vessels(self, body, prefix): return {}
     def set_alarm(self, ut, title, description): pass
     def remove_alarms(self, title_prefix): return 0
     def scene(self): return GameScene.FLIGHT
@@ -838,3 +880,242 @@ def test_cancelling_the_countdown_leaves_the_vessel_on_the_pad():
         director.ascend(90.0, 3_600.0, cancelled=lambda: len(calls) >= 5)
     assert sim.factor == 0 and sim.panel[-1] is None and calls[-1] == (0.0, 1)
     assert sim.stages == 0 and sim.throttle == 0.0
+
+
+# ------------------------------------------------------------------ resume
+
+
+def transfer_orbit(apoapsis: float, periapsis: float, inclination: float = TARGET.inclination,
+                   node: float = TARGET.longitude_of_ascending_node) -> Orbit:
+    """An elliptical orbit around Kerbin, apsides given as altitudes."""
+    ap, pe = RADIUS + apoapsis, RADIUS + periapsis
+    return Orbit(MU, (ap + pe) / 2, (ap - pe) / (ap + pe), math.radians(inclination),
+                 math.radians(node), 0.3, 0.0, 0.0)
+
+
+def test_mission_step_follows_the_orbit():
+    assert mission_step(circular(80_000.0, 0.5, 300.0), TARGET, RADIUS) == STEP_PLANE
+    in_plane = circular(80_000.0, TARGET.inclination, TARGET.longitude_of_ascending_node)
+    assert mission_step(in_plane, TARGET, RADIUS) == STEP_TRANSFER
+    raised = transfer_orbit(TARGET.apoapsis * 1.03, 80_000.0)
+    assert mission_step(raised, TARGET, RADIUS) == STEP_PERIAPSIS
+    almost = transfer_orbit(TARGET.apoapsis * 1.03, TARGET.periapsis)
+    assert mission_step(almost, TARGET, RADIUS) == STEP_TRIM
+    right = transfer_orbit(TARGET.apoapsis * 1.004, TARGET.periapsis * 0.996)
+    assert mission_step(right, TARGET, RADIUS) == STEP_DONE
+
+
+def test_a_trim_brings_a_high_apoapsis_down_for_a_few_m_s():
+    almost = transfer_orbit(TARGET.apoapsis * 1.03, TARGET.periapsis)
+    trim = plan_trim(almost, 0.0, TARGET, RADIUS, 75_000.0)
+    assert trim.label == TRIM_APOAPSIS and -10.0 < trim.prograde < 0
+    after = orbit_after(almost, trim)
+    assert mission_step(after, TARGET, RADIUS) == STEP_DONE
+    assert plan_trim(after, trim.ut, TARGET, RADIUS, 75_000.0) is None
+
+
+def test_the_contracts_probe_is_found_by_its_plane():
+    candidates = {"Sonda": circular(24_500_000.0, 32.2, 311.6),
+                  "Sonda 02": circular(14_900_000.0, 0.1, 315.1),
+                  "Sonda Jennifer Pena": transfer_orbit(10_568_900.0, 79_000.0, 5.399, 107.111)}
+    assert find_probe(candidates, TARGET) == "Sonda Jennifer Pena"
+    assert find_probe({"Sonda": candidates["Sonda"]}, TARGET) is None
+
+
+def test_an_accepted_contract_with_its_probe_in_orbit_is_resumed():
+    game = FakeGame([contract("c1", ContractStatus.ACTIVE, 1)])
+    # The apoapsis burn was flown by hand, 3% too high.
+    game.probes = {"Sonda Jennifer Pena": transfer_orbit(TARGET.apoapsis * 1.03, 80_000.0),
+                   "Sonda": circular(24_500_000.0, 32.2, 311.6)}
+    run, director = mission(game, alarm_threshold=86_400.0)
+
+    def execute(burn, stop=None):
+        director.burns.append(burn)
+        game.probes["Sonda Jennifer Pena"] = orbit_after(
+            game.probes["Sonda Jennifer Pena"], burn)
+        game.now = burn.ut + 30.0
+
+    director.execute = execute
+    result = run.run()
+    assert game.launched == [] and director.ascents == []        # no new probe
+    assert game.switches == ["Sonda Jennifer Pena"]
+    assert result.vessel == "Sonda Jennifer Pena"
+    assert [b.label for b in result.executed] == [RAISE_PERIAPSIS, TRIM_APOAPSIS]
+    final = game.probes["Sonda Jennifer Pena"]
+    assert mission_step(final, TARGET, RADIUS) == STEP_DONE
+
+
+def test_the_dry_run_says_the_probe_would_be_resumed():
+    game = FakeGame([contract("c1", ContractStatus.ACTIVE, 1)])
+    game.probes = {"Sonda Jennifer Pena": transfer_orbit(TARGET.apoapsis, 80_000.0)}
+    preview = mission(game)[0].preview()
+    assert preview.probe == "Sonda Jennifer Pena" and preview.window is None
+
+
+def test_an_offered_contract_never_resumes_a_probe():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 1)])
+    game.probes = {"Sonda Jennifer Pena": transfer_orbit(TARGET.apoapsis, 80_000.0)}
+    run, director = mission(game, wait=False)
+    run.run()
+    assert game.launched == ["Sonda Jane Roe"]
+
+
+def test_contracts_to_move_a_vessel_already_in_space_are_left_aside():
+    from ksp_control.adapters.game.krpc_satellite import _name_in
+
+    names = ["Sonda", "Sonda Jennifer Pena", "Cruise Shannon Hill"]
+    assert _name_in("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
+                    names) == "Sonda Jennifer Pena"
+    assert _name_in("Posiciona el satélite en una órbita específica sobre Kerbin.", names) is None
+    moving = replace(contract("move", ContractStatus.OFFERED, 900_000),
+                     moves="Sonda Jennifer Pena")
+    plain = contract("new", ContractStatus.OFFERED, 100_000)
+    assert choose_contract([moving, plain], RADIUS).contract_id == "new"
+    assert choose_contract([moving], RADIUS) is None
+
+
+# ---------------------------------------------------------------- registry
+
+KEY = "Kerbin|10568990|9937672|5.4|107.1"
+
+
+def test_the_contract_key_comes_from_the_orbit_it_asks_for():
+    rounded = TargetOrbit(10_568_990.0, 9_937_672.0, 5.4, 107.1)
+    assert contract_key(contract("c", ContractStatus.ACTIVE, 1, target=rounded)) == KEY
+
+
+def test_the_registry_file_remembers_and_forgets(tmp_path):
+    from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
+
+    path = tmp_path / "missions.json"
+    registry = JsonSatelliteMissions(path)
+    assert registry.vessel_for(KEY) is None
+    registry.record(KEY, "Sonda Jennifer Pena")
+    assert JsonSatelliteMissions(path).vessel_for(KEY) == "Sonda Jennifer Pena"
+    registry.forget(KEY)
+    assert JsonSatelliteMissions(path).vessels() == {}
+    path.write_text("not json", encoding="utf-8")
+    assert JsonSatelliteMissions(path).vessels() == {}
+
+
+def test_a_launched_probe_is_recorded_against_its_contract():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 1)])
+    registry = MemoryMissions()
+    mission(game, wait=False, missions=registry)[0].run()
+    assert registry.records == {contract_key(game.contracts[0]): "Sonda Jane Roe"}
+
+
+def test_the_recorded_probe_is_resumed_even_for_an_equatorial_orbit():
+    flat = TargetOrbit(1_000_000.0, 990_000.0, 0.3, 50.0)
+    accepted = contract("c1", ContractStatus.ACTIVE, 1, target=flat)
+    game = FakeGame([accepted])
+    # Two probes near the equator: only the record tells them apart.
+    game.probes = {"Sonda 02": circular(14_900_000.0, 0.1, 315.0),
+                   "Sonda Mine": circular(80_000.0, 0.2, 40.0)}
+    registry = MemoryMissions({contract_key(accepted): "Sonda Mine"})
+    preview = mission(game, missions=registry)[0].preview()
+    assert preview.probe == "Sonda Mine"
+    # Without a record the plane is not trusted: a new probe is launched.
+    assert mission(game, missions=MemoryMissions())[0].preview().probe is None
+
+
+def test_a_recorded_probe_that_is_gone_means_a_new_probe():
+    accepted = contract("c1", ContractStatus.ACTIVE, 1)
+    game = FakeGame([accepted])
+    registry = MemoryMissions({contract_key(accepted): "Sonda Lost"})
+    assert mission(game, missions=registry)[0].preview().probe is None
+
+
+def test_the_plane_fallback_skips_probes_recorded_for_other_contracts():
+    accepted = contract("c1", ContractStatus.ACTIVE, 1)
+    game = FakeGame([accepted])
+    game.probes = {"Sonda Other": transfer_orbit(TARGET.apoapsis, 80_000.0),
+                   "Sonda Jennifer Pena": transfer_orbit(TARGET.apoapsis, 80_000.0)}
+    registry = MemoryMissions({"Kerbin|1|1|5.4|107.1": "Sonda Other"})
+    preview = mission(game, missions=registry)[0].preview()
+    assert preview.probe == "Sonda Jennifer Pena"
+
+
+# ------------------------------------------------------------------- moves
+
+MOVE_TARGET = TargetOrbit(147_161.0, 83_286.0, 15.5, 107.1)
+
+
+def _move_offer(vessel: str, reward: float = 48_575.0, cid: str = "move") -> SatelliteContract:
+    return replace(contract(cid, ContractStatus.OFFERED, reward, target=MOVE_TARGET),
+                   moves=vessel, title=f"Posiciona {vessel} en una órbita ajustada sobre Kerbin.")
+
+
+def _move_game(*offers: SatelliteContract) -> FakeGame:
+    game = FakeGame([*offers, contract("new", ContractStatus.OFFERED, 100_000)])
+    game.probes = {"Sonda Jennifer Pena": transfer_orbit(TARGET.apoapsis, TARGET.periapsis),
+                   "Relay Mine": circular(150_000.0, 15.5, 107.1)}
+    return game
+
+
+def _fly_probes(game: FakeGame, director: FakeDirector) -> None:
+    """Burns change the orbit of the active probe."""
+    def execute(burn, stop=None):
+        director.burns.append(burn)
+        name = game.active
+        game.probes[name] = orbit_after(game.probes[name], burn)
+        game.now = burn.ut + 30.0
+    director.execute = execute
+
+
+def test_a_move_of_one_of_our_probes_comes_before_a_new_probe():
+    game = _move_game(_move_offer("Sonda Jennifer Pena"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 3_000.0})
+    run, director = mission(game, alarm_threshold=10 * 86_400.0, missions=registry)
+    _fly_probes(game, director)
+    result = run.run()
+    assert game.accepted == ["move"] and game.launched == []
+    assert result.vessel == "Sonda Jennifer Pena" and result.accepted
+    assert result.executed[0].label == PLANE_CHANGE
+    final = game.probes["Sonda Jennifer Pena"]
+    assert mission_step(final, MOVE_TARGET, RADIUS) == STEP_DONE
+    # The probe is now recorded for the new contract, its fuel updated.
+    assert registry.records[contract_key(_move_offer("x"))] == "Sonda Jennifer Pena"
+    assert registry.fuel["Sonda Jennifer Pena"] == 2_500.0
+
+
+def test_a_probe_without_the_fuel_gets_its_move_declined():
+    game = _move_game(_move_offer("Sonda Jennifer Pena"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 100.0})
+    mission(game, wait=False, missions=registry)[0].run()
+    assert game.declined == ["move"]
+    assert game.accepted == ["new"] and game.launched == ["Sonda Jane Roe"]
+
+
+def test_vessels_that_are_not_contract_probes_are_never_moved():
+    game = _move_game(_move_offer("Relay Mine"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 3_000.0})
+    mission(game, wait=False, missions=registry)[0].run()
+    assert game.declined == [] and game.accepted == ["new"]
+
+
+def test_unknown_fuel_is_measured_by_switching_to_the_probe():
+    game = _move_game(_move_offer("Sonda Jennifer Pena"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"})
+    run, director = mission(game, alarm_threshold=10 * 86_400.0, missions=registry)
+    _fly_probes(game, director)
+    run.run()
+    assert game.switches[0] == "Sonda Jennifer Pena"
+    assert game.accepted == ["move"]
+
+
+def test_an_accepted_move_is_resumed_with_the_probe_it_names():
+    accepted = replace(_move_offer("Sonda Jennifer Pena"), status=ContractStatus.ACTIVE)
+    game = _move_game(accepted)
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 3_000.0})
+    preview = mission(game, missions=registry)[0].preview()
+    assert preview.probe == "Sonda Jennifer Pena"
+
+
+def test_the_dry_run_judges_the_moves_without_acting():
+    game = _move_game(_move_offer("Sonda Jennifer Pena"), _move_offer("Relay Mine", cid="m2"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 100.0})
+    preview = mission(game, missions=registry)[0].preview()
+    assert any("declined" in line for line in preview.moves)
+    assert any("Relay Mine is not one of the contract probes" in line for line in preview.moves)
+    assert game.declined == [] and game.accepted == [] and game.switches == []

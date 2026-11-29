@@ -344,10 +344,20 @@ Each flight:
    - *Orbit*: the vessel stays in orbit until the game marks the tourists'
      orbit destinations as reached (after 2 minutes without it, the
      campaign stops and leaves the vessel in orbit for you).
-   - *Deorbit*: a retrograde node at the apoapsis lowers the periapsis to
-     `--deorbit-periapsis` (default 35 km); the stages above the
-     parachutes are only jettisoned after it, and the landing is as in a
-     suborbital flight. The capsule may come down far from the space
+   - *Deorbit*, a **braked reentry** in two burns when the fuel left pays
+     for them (both burns, the reserve and 50 m/s of real braking; else
+     the single burn below): at the apoapsis the
+     periapsis is lowered to `--brake-periapsis` (default 71 km, just
+     above the atmosphere); at that periapsis the vessel brakes against
+     its motion with all the delta-v left but `--brake-reserve` (30 m/s),
+     and at least enough to bring the periapsis down to
+     `--deorbit-periapsis` (35 km). The spare fuel thus goes into
+     entering the air slower, which heats the capsule less.
+     `--brake-periapsis 0` flies the old single burn: a retrograde node
+     at the apoapsis to `--deorbit-periapsis`. The stages above the
+     parachutes are only jettisoned after the braking (with a long
+     braking burn, already in the thin upper air), and the landing is as
+     in a suborbital flight. The capsule may come down far from the space
      center, which lowers the vessel's recovery value, not the tourists'
      rewards.
 
@@ -409,9 +419,10 @@ flight summary shows it under "recovery and other".
 
 **Game alarms**: before each flight the campaign reads the game's alarm
 clock and stops, without accepting or launching anything, when an alarm
-goes off within `--alarm-margin` minutes of game time (default 60; `0`
+goes off within `--alarm-margin` minutes of game time (default 75; `0`
 ignores alarms). An orbital flight takes about 45 minutes of game time
-from launch to recovery (16 real minutes), a suborbital hop about 8, and
+from launch to recovery (16 real minutes), some 15 more with the braked
+reentry (half an orbit between its two burns), a suborbital hop about 8, and
 during a flight nobody would be at the controls to answer the alarm.
 Alarms that have gone off and are still in the alarm clock stop it too:
 delete them once dealt with. This includes the alarms of
@@ -430,6 +441,75 @@ the last stage, and every decoupler in the stages above it. Run
 `--max-flights 1` the first time to check a new craft. Do not run
 `ksp-part-tests` with throttle control at the same time: both would
 command the throttle.
+
+### Rescuing stranded kerbals
+
+With `--rescue` (a craft with a probe core, such as the HECS), each
+flight may also bring home a kerbal stranded in orbit ("Rescata a Samlin
+de la órbita de Kerbin"): the rescue already accepted, or else the best
+paid offer whose synopsis says the kerbal is in a low orbit ("órbita baja
+de Kerbin"), which is accepted. One rescue per flight; the others wait.
+
+The pod only appears once the contract is accepted. From its orbit come
+the launch time, the parking orbit (below the pod, or above it when it is
+too low) and how long the flight may take at the worst. The gap between
+the two orbits sets how long their phases take to come round, and how
+much delta-v the rendezvous costs.
+
+- For a pod in an inclined orbit, the launch waits for the window into
+  its plane and cannot choose the phase: the parking orbit keeps 100 km
+  from the pod (under 3 hours for the phases to come round in low
+  orbit), and the worst case counts that whole wait.
+- For a pod in a (nearly) equatorial orbit (within 1 degree), any moment
+  puts the craft in its plane, so the launch is **timed for the
+  intercept**: the craft reaches orbit about 45 minutes before the
+  intercept burn, from a model of the climb measured on the first rescue
+  flight. The parking orbit then keeps only 40 km from the pod, which
+  saves delta-v and gives a gentler reentry (from 181 km, 100 km above a
+  pod at 80 km, the tourist craft lacked 112 m/s and its hottest part
+  reached 92% coming down). The wait on the pad is at most some forty
+  minutes, and the worst case counts 75 minutes for the intercept.
+
+Both add a lap for the plane change, the transfer, half an hour to close
+in and board, and the usual hour of a tourist flight. When a game
+alarm goes off within that time, this flight carries the tourists only,
+with a pilot, and the rescue stays accepted for the next one.
+
+A rescue flight goes **without a pilot**: the probe core commands it and
+the pilot's seat is left for the rescued kerbal. It also flies when there
+are no tourists. Without a rescue, flights take a pilot as usual, whatever
+the craft. The flight:
+
+1. waits on the pad for the launch window, with the countdown on the
+   game screen and in the terminal (as `ksp-satellite`), and climbs on
+   the window's heading to the parking orbit;
+2. corrects the plane at the node, burns the intercept at the right
+   moment of the parking orbit and matches velocities at the closest
+   approach;
+3. closes in with short burns and holds still 40 m from the pod. The RCS
+   stays off for the whole rescue: turning with it on, the thrusters push
+   the craft off its orbit (seen on the first rescue); it comes back on
+   afterwards;
+4. sends the kerbal out on EVA. A tourist in the command pod first moves
+   to a free cabin seat (a Mk1 crew cabin may have no hatch; the pod
+   does). The kerbal lets go of the pod's ladder, deploys the jetpack
+   (how each control pushes it is measured first), flies to the side of
+   the command pod and round it, close to the hull and at several
+   heights, until the game reports the hatch, and boards. If the kerbal
+   drifted away, the craft goes to fetch it and the EVA is tried again;
+   if that fails too, a message asks you to bring the kerbal aboard by
+   hand (jetpack: R; move: WASD, Shift/Ctrl; board: F at the hatch), and
+   the script waits until you have;
+5. goes on as a tourist orbital flight: the tourists' orbit, the deorbit,
+   the landing and the recovery, which completes the rescue contract.
+
+A rendezvous that cannot be flown (not enough delta-v, no intercept, a
+miss wider than 20 km, an approach taking too long) is given up: the
+flight comes home with the tourists and the rescue stays accepted. The
+empty pod is left in orbit. The rescued kerbal joins your roster. First
+real rescue (Samlin, 80 km pod): the timed launch, the rendezvous and the
+hold near the pod worked; the EVA needed help, which led to the changes
+above, not yet flown again.
 
 ## Relay constellation
 
@@ -616,6 +696,36 @@ execute them (by hand or with MechJeb's "execute next node"). With an
 80 km parking orbit the first burns usually come within the hour; the last
 one, half an orbit later, is hours away.
 
+**Resuming.** For a contract already accepted whose probe is in orbit,
+the script carries on with that probe instead of launching another: after
+a run stopped while waiting, the game closed meanwhile, or a burn flown by
+hand. Each launched probe is recorded against its contract in
+`--missions` (default `data/satellite-missions.json`, keyed by the orbit
+the contract asks for, since kRPC gives contracts no lasting identifier),
+and that record decides which probe is resumed. A contract with no record
+(a probe launched before the registry) falls back on the plane: a probe
+of ours, named with `--vessel-prefix`, within 2 degrees of the contract's
+plane and recorded for no other contract; that is only trusted for orbits
+inclined 2 degrees or more, as near the equator every probe would match. It switches to the probe, works out from its orbit what is left
+(plane change, apoapsis, periapsis) and plans it from there. Once both
+apsides are up, small trim burns at the apsides bring them within 1% of
+the contract's (a few m/s). `--dry-run` says when it would resume.
+
+**Moving a probe.** With no contract under way, offers to move a vessel
+already in space ("Posiciona Sonda Jennifer Pena en una órbita
+ajustada...") are looked at before launching a new probe. Only probes in
+the `--missions` registry (launched or moved for satellite contracts) may
+be moved: any other vessel, such as a relay or a satellite you placed
+for your own needs, is never offered. The registry also keeps the delta-v
+each probe had left the last time the script flew it (a probe from
+before the registry is switched to once to measure it). An offer whose
+probe lacks the fuel (the plane change and the apsis burns of the move,
+plus 10% and 20 m/s) is declined; the best paid one it can fly is
+accepted, and the probe flies to the new orbit: plane change, then apsis
+burns either way, executed or left with alarms as usual. Without such an
+offer, a new probe is launched for the best new-satellite offer.
+`--dry-run` shows what would happen to each offer.
+
 Game alarms going off before the probe would be in orbit (the launch
 window plus `--alarm-margin` minutes) stop the script before it accepts or
 launches anything. Ctrl+C before the lift-off (during the countdown too)
@@ -642,11 +752,12 @@ src/ksp_control/
 │   │                    ascent rules, orbital mechanics
 │   ├── constellation.py Relay ring plan, resonant orbit, transfers, Kepler
 │   │                    propagation, slots and probe names
-│   └── satellite.py     Satellite contracts, plane change, transfer, launch window
+│   ├── satellite.py     Satellite contracts, plane change, transfer, launch window
+│   └── rescue.py        Rescue contracts, intercept, approach, jetpack guidance
 ├── application/         Use cases + ports
 │   ├── ports.py         GameTelemetryPort, EconomyRepositoryPort, FleetPort,
 │   │                    PartTestGamePort, TourismGamePort, ConstellationGamePort,
-│   │                    SatelliteGamePort, VesselDesignsPort
+│   │                    SatelliteGamePort, RescuePort, VesselDesignsPort
 │   ├── economy_monitor.py
 │   ├── vessel_recovery.py
 │   ├── part_test_assistant.py
@@ -654,7 +765,9 @@ src/ksp_control/
 │   ├── tourism_campaign.py    Contracts -> launch -> flight -> recovery loop
 │   ├── relay_constellation.py Carrier -> resonant orbit -> release -> one probe per lap
 │   ├── satellite_flight.py    Flies a probe to a parking orbit, executes node burns
-│   └── satellite_mission.py   Contract -> window -> launch -> burns or nodes + alarms
+│   ├── satellite_mission.py   Contract -> window -> launch -> burns or nodes + alarms
+│   ├── countdown.py           Launch window countdown with stepped time warp
+│   └── rescue_operation.py    Rendezvous with a stranded kerbal's pod, EVA, boarding
 ├── adapters/
 │   ├── game/            kRPC telemetry, fleet, part tests, tourism, constellation and
 │   │                    satellites; contract text parsing; simulated telemetry

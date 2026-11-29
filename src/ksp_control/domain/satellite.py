@@ -43,6 +43,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ksp_control.domain.constellation import Orbit, Vector, orbit_from_state
+from ksp_control.domain.constellation import plan_transfer as plan_apsis_burns
 from ksp_control.domain.tourism import ContractStatus
 
 SATELLITE_CONTRACT_TYPE = "FinePrint.Contracts.SatelliteContract"
@@ -64,6 +65,23 @@ CHECKED_ECCENTRICITY = 0.05
 PLANE_CHANGE = "Plane change"
 RAISE_APOAPSIS = "Raise apoapsis"
 RAISE_PERIAPSIS = "Raise periapsis"
+TRIM_APOAPSIS = "Adjust apoapsis"
+TRIM_PERIAPSIS = "Adjust periapsis"
+
+# Apsides further than this from the target (the game's measure, see
+# ``OrbitDeviation``) get a trim burn: the contract tolerates several times
+# more, but a trim this size costs next to nothing.
+TRIM_TOLERANCE = 0.01
+# A probe of ours within this angle of the target plane is taken for the
+# contract's probe, in degrees.
+PROBE_PLANE_DEGREES = 2.0
+
+# Where a mission stands, from the probe's orbit (see ``mission_step``).
+STEP_PLANE = 0
+STEP_TRANSFER = 1
+STEP_PERIAPSIS = 2
+STEP_TRIM = 3
+STEP_DONE = 4
 
 
 class SatelliteError(ValueError):
@@ -207,6 +225,10 @@ class SatelliteContract:
         target: The orbit, or ``None`` when it could not be read.
         objectives: Titles of its objectives (what the satellite must
             carry, the orbit, the stability), for the player.
+        moves: For a contract to move a vessel already in space ("Posiciona
+            Sonda Jennifer Pena en una órbita ajustada..."), that vessel's
+            name; ``None`` for a new satellite. Those are left aside for
+            now.
     """
 
     contract_id: str
@@ -216,17 +238,20 @@ class SatelliteContract:
     body: str | None
     target: TargetOrbit | None
     objectives: tuple[str, ...] = ()
+    moves: str | None = None
 
 
 def choose_contract(contracts: list[SatelliteContract], body_radius: float,
                     body: str = "Kerbin") -> SatelliteContract | None:
-    """Pick the contract to fly: one already accepted, else the best offer.
+    """Pick the contract to fly: one already accepted, else the best new-probe offer.
 
-    An accepted contract always comes first: it is already running against
-    its deadline, and the player asked never to pile up a second one while
-    one is pending. Among several, the best paid wins. Only contracts
-    around ``body`` whose orbit could be read, and is not so eccentric that
-    the game checks where its periapsis lies, qualify.
+    An accepted contract always comes first, whatever its kind: it is
+    already running against its deadline, and the player asked never to
+    pile up a second one while one is pending. Among several, the best paid
+    wins. Only contracts around ``body`` whose orbit could be read, and is
+    not so eccentric that the game checks where its periapsis lies,
+    qualify. Offers to move a vessel already in space are not chosen here
+    (see ``move_offers``).
 
     Args:
         contracts: Every satellite contract, offered or active.
@@ -240,11 +265,35 @@ def choose_contract(contracts: list[SatelliteContract], body_radius: float,
         return (contract.body == body and contract.target is not None
                 and contract.target.flyable(body_radius))
 
-    for status in (ContractStatus.ACTIVE, ContractStatus.OFFERED):
-        candidates = [c for c in contracts if c.status is status and flyable(c)]
-        if candidates:
-            return max(candidates, key=lambda c: c.reward)
-    return None
+    active = [c for c in contracts if c.status is ContractStatus.ACTIVE and flyable(c)]
+    if active:
+        return max(active, key=lambda c: c.reward)
+    offers = [c for c in contracts
+              if c.status is ContractStatus.OFFERED and c.moves is None and flyable(c)]
+    return max(offers, key=lambda c: c.reward, default=None)
+
+
+def move_offers(contracts: list[SatelliteContract], body_radius: float, movable: set[str],
+                body: str = "Kerbin") -> list[SatelliteContract]:
+    """Offers to move one of our contract probes, best paid first.
+
+    Only probes launched for satellite contracts may be moved: any other
+    vessel (a relay, a satellite the player placed for their own needs) is
+    never offered to a contract.
+
+    Args:
+        contracts: Every satellite contract, offered or active.
+        body_radius: Radius of the body, in metres.
+        movable: Names of the probes launched for contracts.
+        body: Body the mission flies around.
+
+    Returns:
+        The offers, best paid first.
+    """
+    offers = [c for c in contracts
+              if c.status is ContractStatus.OFFERED and c.moves in movable
+              and c.body == body and c.target is not None and c.target.flyable(body_radius)]
+    return sorted(offers, key=lambda c: c.reward, reverse=True)
 
 
 def unique_vessel_name(prefix: str, existing: list[str], person_name: Callable[[], str],
@@ -510,6 +559,186 @@ def plan_periapsis_burn(orbit: Orbit, after: float, target: TargetOrbit,
     delta_v = _speed_change(orbit.mu, orbit.apoapsis_radius, orbit.semi_major_axis,
                             body_radius + target.periapsis)
     return PlannedBurn(RAISE_PERIAPSIS, ut, delta_v)
+
+
+def contract_key(contract: SatelliteContract) -> str:
+    """A key for a contract that survives a restart of the game.
+
+    Made of the body and the orbit as the contract text gives it (rounded
+    the same way, so the same contract always gives the same key).
+
+    Args:
+        contract: The contract; its orbit must be known.
+
+    Returns:
+        A key such as ``Kerbin|10568990|9937672|5.4|107.1``.
+    """
+    target = contract.target
+    assert target is not None
+    return (f"{contract.body}|{target.apoapsis:.0f}|{target.periapsis:.0f}|"
+            f"{target.inclination:.1f}|{target.longitude_of_ascending_node:.1f}")
+
+
+def plane_identifies_probe(target: TargetOrbit, max_plane: float = PROBE_PLANE_DEGREES) -> bool:
+    """Whether a probe can be told apart by its plane alone.
+
+    For an orbit inclined less than ``max_plane`` the LAN means little:
+    every probe near the equator would be within ``max_plane`` of it.
+
+    Args:
+        target: The contract's orbit.
+        max_plane: Angle within which a probe is taken for the contract's.
+
+    Returns:
+        True when the plane is distinctive enough.
+    """
+    return target.inclination >= max_plane
+
+
+def find_probe(candidates: dict[str, Orbit], target: TargetOrbit,
+               max_plane: float = PROBE_PLANE_DEGREES) -> str | None:
+    """The probe already launched for a contract, among vessels in orbit.
+
+    A probe launched for the contract is in (or near) its plane, which no
+    other vessel shares by chance; the nearest plane wins.
+
+    Args:
+        candidates: Names and orbits of the vessels that could be it (in
+            orbit around the body, named like the probes).
+        target: The contract's orbit.
+        max_plane: Largest angle to the target plane, in degrees.
+
+    Returns:
+        The probe's name, or ``None``.
+    """
+    best: tuple[float, str] | None = None
+    for name, orbit in candidates.items():
+        angle = math.degrees(relative_inclination(orbit.normal, target.normal()))
+        if angle <= max_plane and (best is None or angle < best[0]):
+            best = (angle, name)
+    return None if best is None else best[1]
+
+
+def mission_step(orbit: Orbit, target: TargetOrbit, body_radius: float,
+                 tolerance: float = TRIM_TOLERANCE) -> int:
+    """Where a mission stands, judged from the probe's orbit.
+
+    Args:
+        orbit: The probe's orbit.
+        target: The contract's orbit.
+        body_radius: Radius of the body, in metres.
+        tolerance: Deviation below which the apsides are right.
+
+    Returns:
+        ``STEP_PLANE`` while the plane is off, then ``STEP_TRANSFER``
+        until the apoapsis is up, ``STEP_PERIAPSIS`` until the periapsis
+        is, ``STEP_TRIM`` while either is off by more than ``tolerance``,
+        and ``STEP_DONE``.
+    """
+    if relative_inclination(orbit.normal, target.normal()) >= MIN_PLANE_CHANGE:
+        return STEP_PLANE
+    apoapsis = orbit.apoapsis_radius - body_radius
+    periapsis = orbit.periapsis_radius - body_radius
+    if apoapsis < target.apoapsis * (1.0 - tolerance):
+        return STEP_TRANSFER
+    if periapsis < target.periapsis * (1.0 - tolerance):
+        return STEP_PERIAPSIS
+    if (_relative_gap(apoapsis, target.apoapsis) > tolerance
+            or _relative_gap(periapsis, target.periapsis) > tolerance):
+        return STEP_TRIM
+    return STEP_DONE
+
+
+def plan_trim(orbit: Orbit, after: float, target: TargetOrbit, body_radius: float,
+              min_altitude: float, tolerance: float = TRIM_TOLERANCE) -> PlannedBurn | None:
+    """The next small burn at an apsis that brings the apsides to the target.
+
+    The cheapest pair of apsis burns is worked out
+    (``constellation.plan_transfer``); only the first one is returned, as
+    the second is best planned again from the real orbit afterwards.
+
+    Args:
+        orbit: The probe's orbit.
+        after: Earliest universal time of the burn, in seconds.
+        target: The contract's orbit.
+        body_radius: Radius of the body, in metres.
+        min_altitude: Lowest periapsis allowed on the way, in metres.
+        tolerance: Deviation the apsides may keep.
+
+    Returns:
+        The burn, or ``None`` when the apsides are already right.
+    """
+    burns = plan_apsis_burns(
+        orbit.mu, orbit.periapsis_radius, orbit.apoapsis_radius,
+        body_radius + target.periapsis, body_radius + target.apoapsis,
+        min_radius=body_radius + min_altitude,
+        tolerance=tolerance * min(target.periapsis, target.apoapsis))
+    if not burns:
+        return None
+    first = burns[0]
+    if first.at_periapsis:
+        # A burn at the periapsis moves the apoapsis.
+        return PlannedBurn(TRIM_APOAPSIS, orbit.next_periapsis(after), first.delta_v)
+    return PlannedBurn(TRIM_PERIAPSIS, orbit.next_apoapsis(after), first.delta_v)
+
+
+def move_delta_v(orbit: Orbit, target: TargetOrbit, body_radius: float, after: float,
+                 min_altitude: float) -> float:
+    """Rough delta-v to take a probe from its orbit to a target orbit.
+
+    The plane change at the better node, then the cheapest pair of apsis
+    burns.
+
+    Args:
+        orbit: The probe's orbit.
+        target: The target orbit.
+        body_radius: Radius of the body, in metres.
+        after: Universal time from which the burns may go, in seconds.
+        min_altitude: Lowest periapsis allowed on the way, in metres.
+
+    Returns:
+        The delta-v, in m/s (infinite when no safe pair of burns exists).
+    """
+    plane = plan_plane_change(orbit, after, target.normal())
+    turned = orbit if plane is None else orbit_after(orbit, plane)
+    try:
+        burns = plan_apsis_burns(
+            turned.mu, turned.periapsis_radius, turned.apoapsis_radius,
+            body_radius + target.periapsis, body_radius + target.apoapsis,
+            min_radius=body_radius + min_altitude)
+    except ValueError:
+        return math.inf
+    return (plane.delta_v if plane else 0.0) + sum(abs(b.delta_v) for b in burns)
+
+
+def can_move(delta_v_left: float, needed: float, margin: float = 0.1,
+             reserve: float = 20.0) -> bool:
+    """Whether a probe has the fuel for a move, with some to spare.
+
+    Args:
+        delta_v_left: The probe's delta-v, in m/s.
+        needed: Estimated delta-v of the move, in m/s.
+        margin: Fraction added to the estimate.
+        reserve: Delta-v kept on top, in m/s.
+
+    Returns:
+        True when it covers the estimate, the margin and the reserve.
+    """
+    return delta_v_left >= needed * (1.0 + margin) + reserve
+
+
+def _relative_gap(a: float, b: float) -> float:
+    """Difference of two values over their mean, as the game measures it.
+
+    Args:
+        a: One value.
+        b: The other.
+
+    Returns:
+        ``|a - b| / ((a + b) / 2)``.
+    """
+    mean = (a + b) / 2.0
+    return abs(a - b) / mean if mean else math.inf
 
 
 def orbit_after(orbit: Orbit, burn: PlannedBurn) -> Orbit:

@@ -26,6 +26,11 @@ Examples:
     funds, whichever comes first::
 
         ksp-tourism --craft "Passatgers v1.2" --science-target 160 --funds-target 500000
+
+    With a craft that has a probe core, also rescue kerbals stranded in low
+    orbit, one per flight (flown without a pilot)::
+
+        ksp-tourism --craft "Passatgers v1.4" --funds-target 2000000 --rescue
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import logging
 import math
 import sys
 
+from ksp_control.adapters.countdown_line import CountdownLine
 from ksp_control.adapters.game.krpc_connection import KrpcEndpoint
 from ksp_control.adapters.game.krpc_fleet import KrpcFleet
 from ksp_control.adapters.game.krpc_tourism import KrpcTourismGame
@@ -50,6 +56,7 @@ from ksp_control.application.tourism_campaign import (
     TourismCampaign,
 )
 from ksp_control.application.vessel_recovery import VesselRecoveryService
+from ksp_control.domain.rescue import choose_rescue
 from ksp_control.domain.tourism import (
     PART_TEST_TYPE,
     FlightProfile,
@@ -103,6 +110,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "tourists (costs reputation).")
     parser.add_argument("--offer-wait", type=float, default=60.0,
                         help="Seconds to wait for a new offer after each decline (default: 60).")
+    parser.add_argument("--rescue", action="store_true",
+                        help="The craft has a probe core: each flight may also rescue a kerbal "
+                             "stranded in low orbit (accepting the contract when none is "
+                             "pending), flying without a pilot; the flight then waits for a "
+                             "launch window into the pod's plane, with a countdown. A game "
+                             "alarm within the rescue flight's time postpones the rescue.")
     parser.add_argument("--vessel-prefix", default="Cruise",
                         help="Each launched vessel is named this plus an invented person's name, "
                              "e.g. \"Cruise John Doe\" (default: Cruise).")
@@ -111,10 +124,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--designs", default="data/vessel-designs.json",
                         help="File where the craft of each renamed vessel is recorded, so the "
                              "economy monitor adds up the flights of one design.")
-    parser.add_argument("--alarm-margin", type=float, default=60.0,
+    parser.add_argument("--alarm-margin", type=float, default=75.0,
                         help="Minutes of game time that must be free of game alarms for a "
-                             "flight to start; an orbital flight takes about 45 (default: 60, "
-                             "0: ignore alarms).")
+                             "flight to start; an orbital flight takes about 60 with the "
+                             "braked reentry (default: 75, 0: ignore alarms).")
     parser.add_argument("--max-declines", type=int, default=10,
                         help="Most offers declined before one flight (default: 10).")
     parser.add_argument("--apoapsis", type=float, default=75_000.0,
@@ -136,6 +149,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--orbit-delta-v", type=float, default=3_600.0,
                         help="Vacuum delta-v the craft needs on the pad to try an orbit, in m/s; "
                              "with less it flies a suborbital hop (default: 3,600).")
+    parser.add_argument("--brake-periapsis", type=float, default=71_000.0,
+                        help="Come down from orbit in two burns: lower the periapsis to this "
+                             "altitude, just above the atmosphere, then brake there with the "
+                             "delta-v left, so the capsule enters the air slower and heats less "
+                             "(default: 71,000; 0: a single deorbit burn to "
+                             "--deorbit-periapsis).")
+    parser.add_argument("--brake-reserve", type=float, default=30.0,
+                        help="Delta-v kept after the braking burn, in m/s (default: 30).")
     parser.add_argument("--deorbit-periapsis", type=float, default=35_000.0,
                         help="Periapsis of the deorbit burn, in metres (default: 35,000).")
     parser.add_argument("--pitch", type=float, default=80.0,
@@ -176,6 +197,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--orbit must be above 70,000 m, where space begins at Kerbin")
     if not 0 < args.deorbit_periapsis < 70_000:
         parser.error("--deorbit-periapsis must be inside the atmosphere (0 to 70,000 m)")
+    if args.brake_periapsis and args.brake_periapsis <= 70_000:
+        parser.error("--brake-periapsis must be above the atmosphere (70,000 m), or 0")
+    if args.brake_reserve < 0:
+        parser.error("--brake-reserve cannot be negative")
     if not 0 < args.turn_shape <= 2:
         parser.error("--turn-shape must be between 0 and 2")
     if args.suborbital_only and args.orbit_test:
@@ -184,6 +209,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--min-throttle must be between 0 and 1")
     if args.seats is not None and args.seats < 1:
         parser.error("--seats must be at least 1")
+    if args.rescue and (args.suborbital_only or args.orbit_test):
+        parser.error("--rescue needs orbital flights: not with --suborbital-only or --orbit-test")
     return args
 
 
@@ -198,6 +225,10 @@ def format_summary(summary: FlightSummary) -> str:
     """
     report = summary.report
     waiting = f", {summary.waiting} waiting for a later flight" if summary.waiting else ""
+    if summary.rescued:
+        waiting += f", {summary.rescued} rescued"
+    elif report.rescued is False:
+        waiting += ", rescue given up"
     orbit = ""
     if summary.mission is Mission.ORBITAL:
         where = "in orbit" if report.reached_orbit else "above the atmosphere"
@@ -256,8 +287,11 @@ def main(argv: list[str] | None = None) -> int:
         orbit_turn_shape=args.turn_shape,
         turn_after_first_stage=args.turn_after_first_stage,
         deorbit_periapsis=args.deorbit_periapsis,
+        brake_periapsis=args.brake_periapsis or None,
+        brake_reserve=args.brake_reserve,
     )
-    director = TourismFlightDirector(game, profile)
+    director = TourismFlightDirector(game, profile, rescue_port=game,
+                                     on_countdown=CountdownLine())
     options = CampaignOptions(
         craft=args.craft,
         target_funds=args.funds_target if args.funds_target is not None else math.inf,
@@ -272,9 +306,10 @@ def main(argv: list[str] | None = None) -> int:
         max_declines=args.max_declines,
         vessel_prefix=None if args.keep_craft_name else args.vessel_prefix,
         alarm_margin=args.alarm_margin * 60.0 if args.alarm_margin > 0 else None,
+        rescue=args.rescue,
     )
     campaign = TourismCampaign(game, director.fly, recovery, options, person_name=person_names(),
-                               designs=JsonVesselDesigns(args.designs))
+                               designs=JsonVesselDesigns(args.designs), rescue_port=game)
     try:
         if args.dry_run:
             return _dry_run(game, campaign, options)
@@ -378,6 +413,19 @@ def _dry_run(game: KrpcTourismGame, campaign: TourismCampaign, options: Campaign
     if alarm is not None:
         print(f"Game alarm \"{alarm.title}\" {_when(alarm.seconds_away)}: the campaign would "
               "stop before launching")
+    if options.rescue:
+        rescues = game.read_rescue_contracts()
+        chosen = choose_rescue(rescues, options.body)
+        print(f"Rescue contracts: {len(rescues)}")
+        for rescue in rescues:
+            mark = "  <- next flight" if rescue is chosen else ""
+            where = "low orbit" if rescue.low_orbit else "not a low orbit (left aside)"
+            print(f"  [{rescue.status.value}] {rescue.kerbal} ({where}) - "
+                  f"{rescue.reward:,.0f} funds{mark}")
+        if chosen is not None:
+            print("  The pod only appears once the contract is accepted: its launch window "
+                  "and the alarm check come then. If the rescue goes ahead the flight has no "
+                  "pilot (the probe core flies it)")
     plan = campaign.next_plan()
     if plan.is_empty:
         print("Next flight: nothing to fly.")

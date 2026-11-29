@@ -47,7 +47,21 @@ three steps between the ascent and the space phase:
   destinations as reached.
 * **Deorbit**: a retrograde node at the apoapsis lowers the periapsis
   into the atmosphere. The core stage is only jettisoned afterwards, in
-  the space phase, so it can still burn until then.
+  the space phase, so it can still burn until then. With a braked reentry
+  (``brake_periapsis``) it takes two burns instead, when the fuel left
+  pays for them: the first lowers the periapsis to just above the
+  atmosphere, the second, at that periapsis, spends the delta-v left
+  (beyond a small reserve) against the motion, so the capsule enters the
+  air much slower and heats less. Short of fuel, the single deorbit burn
+  is flown.
+
+A flight that also rescues a stranded kerbal (``RescuePlan``, flown
+without a pilot by the craft's probe core) first waits on the pad for the
+launch window of the pod's plane, with a countdown, climbs on that
+heading to the plan's parking orbit and, once in orbit, has
+``RescueOperation`` pick the kerbal up before the tourists' orbit is
+counted and the craft comes home. A rescue given up leaves the flight to
+go on as a plain orbital one.
 
 While the player switches to another vessel (an EVA, say), the director
 waits without commanding anything: every control acts on the active
@@ -66,7 +80,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 
-from ksp_control.application.ports import TourismGamePort
+from ksp_control.application.countdown import count_down
+from ksp_control.application.ports import RescuePort, TourismGamePort
+from ksp_control.application.rescue_operation import RescueOperation, RescuePlan
+from ksp_control.domain.satellite import PlannedBurn
 from ksp_control.domain.tourism import (
     FlightProfile,
     FlightTelemetry,
@@ -100,6 +117,16 @@ PERIAPSIS_MARGIN = 1_000.0
 # Without an orbit, a periapsis this far above the deorbit periapsis only
 # grazes the atmosphere: the capsule could skim it for many orbits.
 GRAZING_MARGIN = 10_000.0
+# A braked reentry is only flown from an orbit whose periapsis is clearly
+# above the braking periapsis, in metres.
+BRAKE_PERIAPSIS_MARGIN = 2_000.0
+# ... and when the fuel left allows at least this much real braking, in m/s,
+# beyond the burns that a single deorbit would cost anyway.
+BRAKING_WORTH = 50.0
+# Delta-v kept on top of the deorbit burn worked out in the parking orbit:
+# after a rescue the craft is up where the pod was, and coming down from
+# there costs a little more, in m/s.
+RESCUE_DEORBIT_MARGIN = 30.0
 # Landing gear goes down under the canopy once slower than this, in m/s:
 # out of the reentry heat and the fast air, long before the ground.
 GEAR_SPEED = 100.0
@@ -107,6 +134,14 @@ GEAR_SPEED = 100.0
 
 class FlightError(RuntimeError):
     """The flight cannot go on (vessel lost, no control, timeout...)."""
+
+
+class NoControlError(FlightError):
+    """The vessel on the pad cannot be controlled (no pilot, no powered probe core).
+
+    Raised before anything is ignited: the vessel can be recovered for its
+    full cost.
+    """
 
 
 class NotEnoughDeltaVError(FlightError):
@@ -152,6 +187,8 @@ class FlightReport:
         ascent_heat: Highest temperature of any part during the ascent, as
             a fraction of what it withstands.
         reentry_heat: The same during the reentry and the descent.
+        rescued: For a flight with a rescue, whether the kerbal came
+            aboard; ``None`` when no rescue was flown.
     """
 
     vessel: str
@@ -164,6 +201,7 @@ class FlightReport:
     orbit_delta_v_needed: float | None = None
     ascent_heat: float = 0.0
     reentry_heat: float = 0.0
+    rescued: bool | None = None
 
 
 class TourismFlightDirector:
@@ -190,6 +228,8 @@ class TourismFlightDirector:
         timeout: float = 3600.0,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        rescue_port: RescuePort | None = None,
+        on_countdown: Callable[[float, int], None] | None = None,
     ) -> None:
         """Create the director.
 
@@ -202,7 +242,18 @@ class TourismFlightDirector:
             timeout: Real seconds after which the flight is abandoned.
             sleep: Function used to wait.
             clock: Monotonic clock, in seconds.
+            rescue_port: Port for the flights that rescue a kerbal
+                (launch window, rendezvous, EVA); ``None``: no rescues.
+            on_countdown: Called during the launch countdown with the game
+                seconds left and the time warp rate (the terminal line).
         """
+        self._rescue_port = rescue_port
+        self._on_countdown = on_countdown
+        self._rescuer = (None if rescue_port is None
+                         else RescueOperation(rescue_port, self._execute_planned, sleep, clock))
+        # Set at the start of each flight that takes on a rescue.
+        self._rescue: RescuePlan | None = None
+        self._rescued: bool | None = None
         self._game = game
         self._profile = profile
         self._interval = interval
@@ -218,7 +269,7 @@ class TourismFlightDirector:
 
     def fly(self, mission: Mission = Mission.SUBORBITAL,
             orbit_visited: Callable[[], bool] | None = None,
-            hop_helps: bool = True) -> FlightReport:
+            hop_helps: bool = True, rescue: RescuePlan | None = None) -> FlightReport:
         """Fly the mission.
 
         Args:
@@ -229,11 +280,15 @@ class TourismFlightDirector:
             hop_helps: For an orbital flight, whether a suborbital hop
                 would still reach a destination of someone on board; used
                 when the vessel has too little delta-v for an orbit.
+            rescue: A kerbal to pick up in orbit (needs ``rescue_port``);
+                ``None``: none.
 
         Returns:
             The report, once the vessel rests on the ground or the sea.
 
         Raises:
+            NoControlError: When the vessel cannot be controlled; it is
+                still on the pad.
             NotEnoughDeltaVError: When an orbit is out of reach and a hop
                 would help nobody; the vessel is still on the pad.
             FlightError: When the vessel is not on the pad, cannot be
@@ -249,7 +304,9 @@ class TourismFlightDirector:
         if t.parachute_stage is None:
             raise FlightError(f"{t.vessel} has no parachutes")
         if not self._game.has_control():
-            raise FlightError(f"{t.vessel} cannot be controlled: is the pilot in the command pod?")
+            raise NoControlError(
+                f"{t.vessel} cannot be controlled: is the pilot in the command pod (or, flown "
+                "without a pilot, does the probe core have power)?")
 
         self._vessel = t.vessel
         self._deadline = self._clock() + self._timeout
@@ -273,9 +330,24 @@ class TourismFlightDirector:
                            profile.orbit_delta_v)
             orbital = False
             orbit_delta_v_needed = profile.orbit_delta_v
+        # A rescue needs an orbit and the port to fly it.
+        self._rescue = rescue if orbital and self._rescuer is not None else None
+        self._rescued = None
+        if rescue is not None and self._rescue is None:
+            logger.warning("No orbit this flight: the rescue of %s waits for another one",
+                           rescue.kerbal)
+        heading = profile.heading
+        if self._rescue is not None and self._rescue.window is not None:
+            # Into the pod's plane: wait for the pad to pass under it.
+            heading = self._rescue.window.heading
+            count_down(self._rescue_port, self._rescue.window.ut, t.vessel, profile.warp,
+                       self._sleep, self._interval, self._on_countdown)
+            self._deadline = self._clock() + self._timeout
         # The orbital ascent turns all the way to horizontal.
         if orbital:
-            target_apoapsis, final_pitch = profile.orbit_apoapsis, 0.0
+            target_apoapsis = (self._rescue.parking_altitude if self._rescue is not None
+                               else profile.orbit_apoapsis)
+            final_pitch = 0.0
         else:
             target_apoapsis, final_pitch = profile.target_apoapsis, profile.pitch
 
@@ -283,7 +355,7 @@ class TourismFlightDirector:
                     "delta-v in vacuum)", t.vessel, "an orbital" if orbital else "a suborbital",
                     target_apoapsis, delta_v_launch)
         self._game.set_throttle(1.0)
-        self._game.point(90.0, profile.heading)
+        self._game.point(90.0, heading)
         if profile.use_rcs:
             # The autopilot only fires RCS thrusters while the RCS is on,
             # and a vessel launched by kRPC starts with it off.
@@ -365,7 +437,7 @@ class TourismFlightDirector:
                                                   target_apoapsis, profile.orbit_turn_shape)
                 # Re-aim only every half degree: one RPC per change.
                 if abs(wanted_pitch - pitch) >= 0.5 or (wanted_pitch == final_pitch != pitch):
-                    self._game.point(wanted_pitch, profile.heading)
+                    self._game.point(wanted_pitch, heading)
                     pitch = wanted_pitch
                 drag_limit = air_limited_throttle(
                     drag_limit, t.dynamic_pressure, profile.max_dynamic_pressure,
@@ -458,7 +530,8 @@ class TourismFlightDirector:
         return FlightReport(final.vessel, reached_space, self._max_altitude, final.situation,
                             reached_orbit=reached_orbit, delta_v_launch=delta_v_launch,
                             delta_v_orbit=delta_v_orbit, orbit_delta_v_needed=orbit_delta_v_needed,
-                            ascent_heat=ascent_heat, reentry_heat=reentry_heat)
+                            ascent_heat=ascent_heat, reentry_heat=reentry_heat,
+                            rescued=self._rescued)
 
     # ---------------------------------------------------------------- orbit
 
@@ -528,18 +601,35 @@ class TourismFlightDirector:
         left = self._game.read_propulsion()
         logger.info("In orbit: periapsis %.0f m, apoapsis %.0f m; %.0f m/s left",
                     t.periapsis, t.apoapsis, left.delta_v)
+        if self._rescue is not None and self._rescuer is not None:
+            # What the rescue may spend: beyond the way home (from a little
+            # higher, where the pod is) and the reserve.
+            spare = left.delta_v - deorbit - profile.delta_v_reserve - RESCUE_DEORBIT_MARGIN
+            # The rendezvous may wait hours of game time, and a boarding by
+            # hand as long as the player needs: no flight time limit then.
+            self._deadline = math.inf
+            try:
+                self._rescued = self._rescuer.pick_up(self._rescue, self._vessel, spare)
+            finally:
+                self._deadline = self._clock() + self._timeout
+            left = self._game.read_propulsion()
         self._wait_for_orbit_objectives(orbit_visited)
 
-        # Deorbit at the apoapsis: lowering the periapsis from there is the
-        # cheapest, and leaves time to turn the vessel around.
         t = self._read_own()
-        radius = t.body_radius + t.apoapsis
-        deorbit_dv = apsis_burn_dv(t.mu, radius, t.semi_major_axis,
-                                   t.body_radius + profile.deorbit_periapsis)
-        burn_at = t.ut + t.time_to_apoapsis
-        if t.time_to_apoapsis < 2 * TURN_MARGIN:
-            burn_at += t.period
-        self._burn("Deorbit", burn_at, deorbit_dv, left)
+        if (profile.brake_periapsis is not None
+                and t.periapsis > profile.brake_periapsis + BRAKE_PERIAPSIS_MARGIN
+                and self._braking_affordable(t, left)):
+            self._braked_deorbit(t, left)
+        else:
+            # Deorbit at the apoapsis: lowering the periapsis from there is
+            # the cheapest, and leaves time to turn the vessel around.
+            radius = t.body_radius + t.apoapsis
+            deorbit_dv = apsis_burn_dv(t.mu, radius, t.semi_major_axis,
+                                       t.body_radius + profile.deorbit_periapsis)
+            burn_at = t.ut + t.time_to_apoapsis
+            if t.time_to_apoapsis < 2 * TURN_MARGIN:
+                burn_at += t.period
+            self._burn("Deorbit", burn_at, deorbit_dv, left)
         t = self._read_own()
         if t.in_orbit:
             self._game.release_controls()
@@ -549,6 +639,74 @@ class TourismFlightDirector:
             )
         logger.info("Deorbited: periapsis %.0f m", t.periapsis)
         return True, left.delta_v
+
+    def _braking_affordable(self, t: FlightTelemetry, propulsion: Propulsion) -> bool:
+        """Whether the fuel left pays for a braked reentry worth flying.
+
+        It must cover lowering the periapsis to ``brake_periapsis``, the
+        smallest braking there that still brings the periapsis down to
+        ``deorbit_periapsis``, the reserve, and ``BRAKING_WORTH`` of real
+        braking on top. Otherwise the single deorbit burn of old is flown.
+
+        Args:
+            t: Telemetry in orbit.
+            propulsion: Engines at hand.
+
+        Returns:
+            True when the two burns are worth it.
+        """
+        profile = self._profile
+        assert profile.brake_periapsis is not None
+        apoapsis = t.body_radius + t.apoapsis
+        periapsis = t.body_radius + profile.brake_periapsis
+        lower = abs(apsis_burn_dv(t.mu, apoapsis, t.semi_major_axis, periapsis))
+        minimum = abs(apsis_burn_dv(t.mu, periapsis, (apoapsis + periapsis) / 2.0,
+                                    t.body_radius + profile.deorbit_periapsis))
+        needed = lower + minimum + profile.brake_reserve + BRAKING_WORTH
+        if propulsion.delta_v >= needed:
+            return True
+        logger.info("%.0f m/s left, a braked reentry needs about %.0f: a single deorbit burn "
+                    "instead", propulsion.delta_v, needed)
+        return False
+
+    def _braked_deorbit(self, t: FlightTelemetry, propulsion: Propulsion) -> None:
+        """Come down in two burns, spending the spare fuel to enter slower.
+
+        The first burn, at the apoapsis, lowers the periapsis to
+        ``brake_periapsis``, just above the atmosphere, where the air does
+        not slow the vessel yet. The second, centred on that periapsis,
+        burns against the motion everything left beyond ``brake_reserve``
+        (and at least what brings the periapsis down to
+        ``deorbit_periapsis``): the capsule then falls into the air at a
+        fraction of the orbital speed.
+
+        Args:
+            t: Telemetry in orbit.
+            propulsion: Engines at hand.
+        """
+        profile = self._profile
+        assert profile.brake_periapsis is not None
+        radius = t.body_radius + t.apoapsis
+        lower = apsis_burn_dv(t.mu, radius, t.semi_major_axis,
+                              t.body_radius + profile.brake_periapsis)
+        burn_at = t.ut + t.time_to_apoapsis
+        if t.time_to_apoapsis < 2 * TURN_MARGIN:
+            burn_at += t.period
+        target = profile.brake_periapsis
+        self._burn("Lower periapsis", burn_at, lower, propulsion,
+                   stop=lambda r: r.periapsis <= target)
+
+        t = self._read_own()
+        left = self._game.read_propulsion()
+        minimum = abs(apsis_burn_dv(t.mu, t.body_radius + t.periapsis, t.semi_major_axis,
+                                    t.body_radius + profile.deorbit_periapsis))
+        braking = max(minimum, left.delta_v - profile.brake_reserve)
+        burn_at = t.ut + t.time_to_periapsis
+        if t.time_to_periapsis < 2 * TURN_MARGIN:
+            burn_at += t.period
+        logger.info("Periapsis at %.0f m: braking there with %.0f m/s of the %.0f m/s left",
+                    t.periapsis, braking, left.delta_v)
+        self._burn("Braking", burn_at, -braking, left)
 
     def _lower_grazing_periapsis(self, t: FlightTelemetry) -> None:
         """Bring a periapsis that only grazes the atmosphere down to deorbit.
@@ -587,8 +745,17 @@ class TourismFlightDirector:
         self._burn("Deorbit", burn_at, delta_v, propulsion,
                    stop=lambda r: r.periapsis <= profile.deorbit_periapsis)
 
+    def _execute_planned(self, burn: PlannedBurn) -> None:
+        """Execute a burn with all three components (for the rescue).
+
+        Args:
+            burn: The burn.
+        """
+        self._burn(burn.label, burn.ut, burn.delta_v, self._game.read_propulsion(), node=burn)
+
     def _burn(self, label: str, ut: float, delta_v: float, propulsion: Propulsion,
-              stop: Callable[[FlightTelemetry], bool] | None = None) -> None:
+              stop: Callable[[FlightTelemetry], bool] | None = None,
+              node: PlannedBurn | None = None) -> None:
         """Execute a maneuver node: aim, wait (warping), burn, clean up.
 
         The burn is centred on the node, so it starts half its duration
@@ -605,16 +772,24 @@ class TourismFlightDirector:
             propulsion: Engines at hand, to estimate the duration.
             stop: Ends the burn early when it returns True for the latest
                 telemetry (the node's delta-v is then only an upper bound).
+            node: The burn with all its components (prograde, normal,
+                radial); ``None`` for a prograde burn of ``delta_v``.
         """
         duration = burn_time(delta_v, propulsion.thrust, propulsion.isp, propulsion.mass)
         if not math.isfinite(duration):
             duration = 0.0  # no thrust now; staging may bring some
         start = ut - duration / 2.0
-        self._game.add_node(ut, delta_v)
+        if node is not None and self._rescue_port is not None:
+            self._game.remove_nodes()
+            self._rescue_port.add_maneuver(node)
+            what = node.describe()
+        else:
+            self._game.add_node(ut, delta_v)
+            what = (f"{label}: {abs(delta_v):.0f} m/s "
+                    f"{'prograde' if delta_v >= 0 else 'retrograde'}")
         self._game.aim_at_node()
         t = self._read_own()
-        logger.info("%s: %.0f m/s %s, about %.0f s of burn, starting in %.0f s", label,
-                    abs(delta_v), "prograde" if delta_v >= 0 else "retrograde", duration,
+        logger.info("%s, about %.0f s of burn, starting in %.0f s", what, duration,
                     start - t.ut)
         self._wait_aligned()
 

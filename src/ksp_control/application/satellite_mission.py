@@ -35,6 +35,29 @@ When an alarm time comes the probe must be the active vessel:
   ``WARNING_INTERVAL`` and waits until they switch to the probe or go to
   the space center.
 
+A contract already accepted whose probe is in orbit is **resumed** instead
+of launching another probe. Each launched probe is written down against
+its contract (``SatelliteMissionsPort``, keyed by the orbit the contract
+asks for); that record decides, the probe's plane only confirming it. A
+contract with no record (launched before the registry existed) falls back
+on the plane: a probe of ours, named with the prefix, in the contract's
+plane and recorded for no other contract; that is only trusted for an
+orbit inclined enough for its plane to be distinctive. Once resumed: where the mission stands comes from the probe's
+orbit (``mission_step``), and the burns still to do are planned from it.
+That covers a run stopped while waiting, the game closed meanwhile, or
+burns flown by hand in between. Once both apsides are up, small trim
+burns at the apsides bring them within ``TRIM_TOLERANCE`` of the target.
+
+**Moving a probe.** With no contract under way, offers to move a vessel
+already in space are looked at before any new probe is launched. Only
+probes recorded for satellite contracts qualify (any other vessel of the
+player is never offered). A probe whose fuel does not cover the move (its
+delta-v, as recorded the last time the script flew it, or measured by
+switching to it, against ``move_delta_v`` plus a margin) gets its offer
+declined; the best paid offer it can fly is accepted, and the probe is
+flown to the new orbit like a resumed one: plane change, then apsis burns
+(``plan_trim``). Without such an offer, a new probe is launched.
+
 Before the apoapsis burn, KSP's predicted path is checked for an encounter
 with another body (the Mun, whose sphere of influence reaches down to
 orbits like the contracts' ones): both the transfer up to the periapsis
@@ -61,13 +84,14 @@ import logging
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ksp_control.application.ports import (
     Notice,
     NoticeLevel,
     NoticePlacement,
     SatelliteGamePort,
+    SatelliteMissionsPort,
     VesselDesignsPort,
 )
 from ksp_control.application.satellite_flight import SatelliteFlightDirector
@@ -78,19 +102,35 @@ from ksp_control.domain.satellite import (
     PLANE_CHANGE,
     RAISE_APOAPSIS,
     RAISE_PERIAPSIS,
+    STEP_DONE,
+    STEP_PERIAPSIS,
+    STEP_PLANE,
+    STEP_TRANSFER,
+    STEP_TRIM,
+    TRIM_APOAPSIS,
+    TRIM_PERIAPSIS,
     LaunchWindow,
     MissionEstimate,
     PlannedBurn,
     SatelliteContract,
     TargetOrbit,
+    PROBE_PLANE_DEGREES,
+    can_move,
     choose_contract,
+    contract_key,
     estimate_mission,
+    find_probe,
     launch_window,
+    mission_step,
+    move_delta_v,
+    move_offers,
     orbit_after,
     orbit_deviation,
     plan_periapsis_burn,
     plan_plane_change,
     plan_transfer,
+    plan_trim,
+    plane_identifies_probe,
     relative_inclination,
     unique_vessel_name,
 )
@@ -119,6 +159,8 @@ PLANE_CHECK_DEGREES = 0.5
 # between two warnings while the player is on another vessel.
 WAIT_POLL = 2.0
 WARNING_INTERVAL = 30.0
+# Trim burns never take the periapsis below this altitude, in metres.
+MIN_TRIM_ALTITUDE = 75_000.0
 # Game seconds the final orbit must stay clear of other bodies after the
 # last burn when no lap gives a final orbit clear for good: the contract
 # needs ten seconds of stability; an hour leaves room for a late burn.
@@ -172,6 +214,10 @@ class MissionPreview:
         estimate: Delta-v of the burns after the parking orbit.
         alarm: A game alarm that would stop the mission, if any.
         now: Universal time of the preview.
+        probe: The probe already in orbit for the contract, which would be
+            resumed instead of launching one, if any.
+        moves: What would happen to each offer to move one of our probes,
+            one line each.
     """
 
     contracts: tuple[SatelliteContract, ...]
@@ -180,6 +226,8 @@ class MissionPreview:
     estimate: MissionEstimate | None
     alarm: GameAlarm | None
     now: float
+    probe: str | None = None
+    moves: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -222,7 +270,8 @@ class SatelliteMission:
                  options: MissionOptions, person_name: Callable[[], str],
                  designs: VesselDesignsPort | None = None,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 missions: SatelliteMissionsPort | None = None) -> None:
         """Create the mission.
 
         Args:
@@ -234,8 +283,12 @@ class SatelliteMission:
                 nowhere.
             sleep: Function used to wait (real time).
             clock: Monotonic clock (real time), in seconds.
+            missions: Where each probe is written down against its
+                contract; ``None``: nowhere (resuming then relies on the
+                probe's plane).
         """
         self._clock = clock
+        self._missions = missions
         self._game = game
         self._director = director
         self._options = options
@@ -262,13 +315,20 @@ class SatelliteMission:
         rotation = self._game.body_rotation(options.body)
         contract = choose_contract(list(contracts), rotation.radius, options.body)
         window = estimate = alarm = None
+        probe = self._probe_for(contract)
+        if probe is not None:
+            return MissionPreview(contracts, contract, None, None, None, rotation.ut, probe)
+        moves: tuple[str, ...] = ()
+        if contract is None or contract.status is not ContractStatus.ACTIVE:
+            moves = tuple(self._judge_moves(list(contracts), rotation.radius, act=False)[1])
         if contract is not None and contract.target is not None:
             window = self._window(contract.target, KSC_LAUNCH_PAD,
                                   rotation.ut + LAUNCH_PREPARATION)
             estimate = estimate_mission(rotation.mu, rotation.radius,
                                         self._director_altitude(), contract.target)
             alarm = self._alarm_in_the_way(rotation.ut, window)
-        return MissionPreview(contracts, contract, window, estimate, alarm, rotation.ut)
+        return MissionPreview(contracts, contract, window, estimate, alarm, rotation.ut,
+                              moves=moves)
 
     # ------------------------------------------------------------------ run
 
@@ -288,11 +348,20 @@ class SatelliteMission:
         contracts = self._game.read_satellite_contracts()
         rotation = self._game.body_rotation(options.body)
         contract = choose_contract(contracts, rotation.radius, options.body)
+        if contract is None or contract.status is not ContractStatus.ACTIVE:
+            # Nothing under way: moving one of our probes comes before a
+            # new one.
+            move, _ = self._judge_moves(contracts, rotation.radius, act=True)
+            if move is not None:
+                return self._take_move(move, rotation.radius)
         if contract is None or contract.target is None:
             raise MissionError(_why_no_contract(contracts, options.body))
         target = contract.target
         logger.info("Contract \"%s\" (%s, %s funds): %s", contract.title, contract.status.value,
                     f"{contract.reward:,.0f}", target.describe())
+        probe = self._probe_for(contract)
+        if probe is not None:
+            return self._resume(contract, probe, rotation.radius)
 
         window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
         alarm = self._alarm_in_the_way(rotation.ut, window)
@@ -318,6 +387,8 @@ class SatelliteMission:
         self._vessel = self._game.launch(options.craft, [], name)
         if self._designs is not None:
             self._designs.record(self._vessel, options.craft)
+        if self._missions is not None:
+            self._missions.record(contract_key(contract), self._vessel)
         logger.info("%s on the launch pad", self._vessel)
 
         # The window again, from where the vessel really stands.
@@ -331,21 +402,106 @@ class SatelliteMission:
                         format_duration(window.ut - rotation.ut),
                         "northbound" if window.ascending else "southbound", window.heading)
         self._director.ascend(heading, launch_ut, cancelled=lambda: self._stop)
+        self._note_delta_v()
 
         executed, scheduled = self._burns(target, rotation.radius)
         orbit = self._game.orbit_elements()
         return MissionResult(contract, accepted, self._vessel, tuple(executed), tuple(scheduled),
                              orbit, self._stop)
 
+    # --------------------------------------------------------------- resume
+
+    def _probe_for(self, contract: SatelliteContract | None) -> str | None:
+        """The probe already in orbit for an accepted contract, if any.
+
+        Args:
+            contract: The contract to fly.
+
+        Returns:
+            The probe's name, or ``None`` (also for an offered contract).
+        """
+        if (contract is None or contract.target is None
+                or contract.status is not ContractStatus.ACTIVE):
+            return None
+        options = self._options
+        target = contract.target
+        key = contract_key(contract)
+        recorded = self._missions.vessel_for(key) if self._missions is not None else None
+        if contract.moves is not None:
+            # A contract to move a probe names it.
+            recorded = contract.moves
+        if recorded is not None:
+            orbiting = self._game.orbiting_vessels(options.body, recorded)
+            orbit = orbiting.get(recorded)
+            if orbit is None:
+                logger.warning("%s, recorded for this contract, is no longer in orbit around "
+                               "%s: a new probe is needed", recorded, options.body)
+                return None
+            angle = math.degrees(relative_inclination(orbit.normal, target.normal()))
+            if angle > PROBE_PLANE_DEGREES:
+                logger.info("%s is %.1f° off the contract's plane: the resumed mission starts "
+                            "with a plane change", recorded, angle)
+            return recorded
+        # No record (a probe launched before the registry): its plane, if
+        # distinctive, and no other contract's probe.
+        if not plane_identifies_probe(target):
+            return None
+        taken = set(self._missions.vessels().values()) if self._missions is not None else set()
+        candidates = {name: orbit for name, orbit in self._game.orbiting_vessels(
+            options.body, f"{options.vessel_prefix} ").items() if name not in taken}
+        return find_probe(candidates, target)
+
+    def _resume(self, contract: SatelliteContract, probe: str,
+                body_radius: float, accepted: bool = False) -> MissionResult:
+        """Carry on with the probe already in orbit for the contract.
+
+        For a contract to move the probe, the burns go from whatever orbit
+        it is in: a plane change if needed, then apsis burns either way.
+
+        Args:
+            contract: The contract.
+            probe: The probe's name.
+            body_radius: Radius of the body, in metres.
+            accepted: Whether this run accepted the contract.
+
+        Returns:
+            The result, as for a new probe.
+        """
+        target = contract.target
+        assert target is not None
+        self._vessel = probe
+        if self._missions is not None:
+            self._missions.record(contract_key(contract), probe)
+        if self._game.active_vessel() != probe:
+            logger.info("Taking command of %s", probe)
+            self._game.switch_to(probe)
+        orbit = self._orbit()
+        self._note_delta_v()
+        general = contract.moves is not None
+        step = mission_step(orbit, target, body_radius)
+        if general and step != STEP_PLANE:
+            # Moving from any orbit: apsis burns, whichever way they go.
+            step = STEP_TRIM if step != STEP_DONE else STEP_DONE
+        logger.info("%s %s for this contract: %s", "Moving" if general else "Resuming with",
+                    probe, _STEP_NAMES[step])
+        self._log_orbit("Now", target, body_radius)
+        executed, scheduled = self._burns(target, body_radius, step, general)
+        return MissionResult(contract, accepted, probe, tuple(executed), tuple(scheduled),
+                             self._game.orbit_elements(), self._stop)
+
     # --------------------------------------------------------------- burns
 
-    def _burns(self, target: TargetOrbit,
-               body_radius: float) -> tuple[list[PlannedBurn], list[PlannedBurn]]:
+    def _burns(self, target: TargetOrbit, body_radius: float, step: int = STEP_PLANE,
+               general: bool = False) -> tuple[list[PlannedBurn], list[PlannedBurn]]:
         """Execute the near burns and leave the far ones as nodes with alarms.
 
         Args:
             target: The target orbit.
             body_radius: Radius of the body, in metres.
+            step: Where the mission stands (see ``mission_step``).
+            general: The probe starts from any orbit (a move): after the
+                plane change, apsis burns either way instead of the
+                transfer from a low parking orbit.
 
         Returns:
             The executed and the scheduled burns.
@@ -355,13 +511,11 @@ class SatelliteMission:
                 planned.
         """
         executed: list[PlannedBurn] = []
-        # 0: plane change still to do; 1: transfer still to start;
-        # 2: only the periapsis burn is left; 3: done.
-        step = 0
-        while step < 3:
+        while step < STEP_DONE:
             orbit = self._orbit()
             now = self._game.ut()
-            burns = self._remaining(orbit, now + BURN_LEAD, target, body_radius, step)
+            burns = self._remaining(orbit, now + BURN_LEAD, target, body_radius, step,
+                                    general)
             if not burns:
                 break
             first = burns[0]
@@ -381,8 +535,10 @@ class SatelliteMission:
                 first = self._checked_plane_change(first, target)
             self._director.execute(first, stop=_reached(first, target))
             executed.append(first)
+            self._note_delta_v()
             self._log_orbit(f"After the {first.label.lower()}", target, body_radius)
-            step = {PLANE_CHANGE: 1, RAISE_APOAPSIS: 2}.get(first.label, 3)
+            step = {PLANE_CHANGE: STEP_TRIM if general else STEP_TRANSFER,
+                    RAISE_APOAPSIS: STEP_PERIAPSIS}.get(first.label, STEP_TRIM)
         return executed, []
 
     def _log_orbit(self, when: str, target: TargetOrbit, body_radius: float) -> None:
@@ -407,7 +563,7 @@ class SatelliteMission:
                     orbit_deviation(orbit, target, body_radius).describe())
 
     def _remaining(self, orbit: Orbit, after: float, target: TargetOrbit, body_radius: float,
-                   step: int) -> list[PlannedBurn]:
+                   step: int, general: bool = False) -> list[PlannedBurn]:
         """Plan every burn still to do, from the orbit now.
 
         Args:
@@ -416,22 +572,29 @@ class SatelliteMission:
             target: The target orbit.
             body_radius: Radius of the body, in metres.
             step: Where the mission is (see ``_burns``).
+            general: Apsis burns either way after the plane change (a move).
 
         Returns:
             The burns, in order.
         """
         burns: list[PlannedBurn] = []
-        if step == 0:
+        if step == STEP_PLANE:
             plane = plan_plane_change(orbit, after, target.normal())
             if plane is not None:
                 burns.append(plane)
                 orbit = orbit_after(orbit, plane)
                 after = plane.ut + BURN_LEAD
-            step = 1
-        if step == 1:
+            step = STEP_TRIM if general else mission_step(orbit, target, body_radius)
+            if step == STEP_PLANE:
+                step = STEP_TRANSFER  # the plane change is already planned
+        if step == STEP_TRANSFER:
             burns.extend(plan_transfer(orbit, after, target, body_radius))
-        elif step == 2:
+        elif step == STEP_PERIAPSIS:
             burns.append(plan_periapsis_burn(orbit, after, target, body_radius))
+        elif step == STEP_TRIM:
+            trim = plan_trim(orbit, after, target, body_radius, MIN_TRIM_ALTITUDE)
+            if trim is not None:
+                burns.append(trim)
         return burns
 
     def _checked_plane_change(self, burn: PlannedBurn, target: TargetOrbit) -> PlannedBurn:
@@ -611,6 +774,120 @@ class SatelliteMission:
             self._sleep(WAIT_POLL)
         return False
 
+    # ---------------------------------------------------------------- moves
+
+    def _judge_moves(self, contracts: list[SatelliteContract], body_radius: float,
+                     act: bool) -> tuple[SatelliteContract | None, list[str]]:
+        """Pick the offer to move one of our probes, declining hopeless ones.
+
+        Args:
+            contracts: Every satellite contract.
+            body_radius: Radius of the body, in metres.
+            act: Whether to act on it: decline the offers a probe has no
+                fuel for, and switch to a probe whose fuel is unknown to
+                measure it. Without it (a dry run) nothing changes.
+
+        Returns:
+            The offer to take (or ``None``) and a line per offer saying
+            what happens to it.
+        """
+        options = self._options
+        if self._missions is None:
+            return None, []
+        ours = set(self._missions.vessels().values())
+        notes = [f"{c.title}: {c.moves} is not one of the contract probes, left aside"
+                 for c in contracts
+                 if c.status is ContractStatus.OFFERED and c.moves and c.moves not in ours]
+        offers = move_offers(contracts, body_radius, ours, options.body)
+        if not offers:
+            return None, notes
+        orbiting = self._game.orbiting_vessels(options.body, "")
+        now = self._game.ut()
+        chosen = None
+        for offer in offers:
+            assert offer.target is not None and offer.moves is not None
+            orbit = orbiting.get(offer.moves)
+            if orbit is None:
+                notes.append(f"{offer.title}: {offer.moves} is not in orbit, left aside")
+                continue
+            needed = move_delta_v(orbit, offer.target, body_radius, now + BURN_LEAD,
+                                  MIN_TRIM_ALTITUDE)
+            left = self._probe_delta_v(offer.moves, measure=act)
+            if left is None:
+                notes.append(f"{offer.title}: {offer.moves} needs about {needed:,.0f} m/s; its "
+                             "fuel is unknown (measured on a real run)")
+                if chosen is None and not act:
+                    chosen = offer
+                continue
+            if not can_move(left, needed):
+                notes.append(f"{offer.title}: {offer.moves} needs about {needed:,.0f} m/s and "
+                             f"has {left:,.0f}: declined")
+                if act:
+                    logger.warning("Declining \"%s\": %s needs about %s m/s and has %s left",
+                                   offer.title, offer.moves, f"{needed:,.0f}", f"{left:,.0f}")
+                    self._game.decline_contract(offer.contract_id)
+                continue
+            if chosen is None:
+                chosen = offer
+                notes.append(f"{offer.title}: {offer.moves} needs about {needed:,.0f} m/s and "
+                             f"has {left:,.0f}: would be flown")
+            else:
+                notes.append(f"{offer.title}: {offer.moves} could fly it too; a better paid "
+                             "offer comes first")
+        return chosen, notes
+
+    def _probe_delta_v(self, vessel: str, measure: bool) -> float | None:
+        """The delta-v a probe has left.
+
+        Args:
+            vessel: The probe's name.
+            measure: When the registry does not know it, switch to the
+                probe and read it (else return ``None``).
+
+        Returns:
+            The delta-v, in m/s, or ``None``.
+        """
+        assert self._missions is not None
+        known = self._missions.delta_v(vessel)
+        if known is not None or not measure:
+            return known
+        logger.info("Taking command of %s to see how much fuel it has", vessel)
+        self._game.switch_to(vessel)
+        left = self._game.read_propulsion().delta_v
+        self._missions.record_delta_v(vessel, left)
+        return left
+
+    def _take_move(self, offer: SatelliteContract, body_radius: float) -> MissionResult:
+        """Accept an offer to move one of our probes and fly it.
+
+        Args:
+            offer: The offer.
+            body_radius: Radius of the body, in metres.
+
+        Returns:
+            The result, as for a resumed probe.
+
+        Raises:
+            MissionError: When the game does not accept it.
+        """
+        assert offer.moves is not None and offer.target is not None
+        logger.info("Accepting \"%s\" (%s funds): moving %s to %s", offer.title,
+                    f"{offer.reward:,.0f}", offer.moves, offer.target.describe())
+        if self._stop:
+            raise MissionError("stopped before accepting")
+        self._game.accept_contract(offer.contract_id)
+        status = self._game.contract_status(offer.contract_id)
+        if status is not ContractStatus.ACTIVE:
+            raise MissionError(f"the game did not accept the contract (it is {status.value})")
+        return self._resume(replace(offer, status=ContractStatus.ACTIVE), offer.moves,
+                            body_radius, accepted=True)
+
+    def _note_delta_v(self) -> None:
+        """Write down the delta-v the probe has left, for later moves."""
+        if self._missions is None or not self._vessel:
+            return
+        self._missions.record_delta_v(self._vessel, self._game.read_propulsion().delta_v)
+
     # -------------------------------------------------------------- helpers
 
     def _window(self, target: TargetOrbit, site: tuple[float, float],
@@ -687,7 +964,24 @@ def _reached(burn: PlannedBurn, target: TargetOrbit) -> Callable[[FlightTelemetr
         return lambda t: t.apoapsis >= target.apoapsis
     if burn.label == RAISE_PERIAPSIS:
         return lambda t: t.periapsis >= target.periapsis
+    if burn.label == TRIM_APOAPSIS:
+        if burn.prograde >= 0:
+            return lambda t: t.apoapsis >= target.apoapsis
+        return lambda t: t.apoapsis <= target.apoapsis
+    if burn.label == TRIM_PERIAPSIS:
+        if burn.prograde >= 0:
+            return lambda t: t.periapsis >= target.periapsis
+        return lambda t: t.periapsis <= target.periapsis
     return None
+
+
+_STEP_NAMES = {
+    STEP_PLANE: "the plane needs a change",
+    STEP_TRANSFER: "the apoapsis is still to raise",
+    STEP_PERIAPSIS: "the periapsis is still to raise",
+    STEP_TRIM: "the apsides need adjusting",
+    STEP_DONE: "the orbit is already right",
+}
 
 
 def _why_no_contract(contracts: list[SatelliteContract], body: str) -> str:

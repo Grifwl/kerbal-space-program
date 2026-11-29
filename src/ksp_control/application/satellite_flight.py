@@ -40,12 +40,9 @@ import time
 from collections.abc import Callable
 
 from ksp_control.application.ports import SatelliteGamePort
-from ksp_control.domain.satellite import (
-    RAILS_WARP_RATES,
-    PlannedBurn,
-    countdown_warp_factor,
-    format_countdown,
-)
+from ksp_control.application.countdown import LaunchCancelled as CountdownCancelled
+from ksp_control.application.countdown import count_down
+from ksp_control.domain.satellite import PlannedBurn
 from ksp_control.domain.tourism import (
     FlightProfile,
     FlightTelemetry,
@@ -69,16 +66,11 @@ ALIGNED_DEGREES = 5.0
 NODE_TOLERANCE = 0.2
 # A periapsis top-up stops this far above the atmosphere, in metres.
 PERIAPSIS_MARGIN = 1_000.0
-# Time warp to the launch window stops this many seconds before it, so
-# the last seconds of the countdown run in normal time.
-LAUNCH_MARGIN = 10.0
-
-
 class SatelliteFlightError(RuntimeError):
     """The flight cannot go on (vessel lost, no control, out of fuel...)."""
 
 
-class LaunchCancelled(SatelliteFlightError):
+class LaunchCancelled(SatelliteFlightError, CountdownCancelled):
     """The countdown was cancelled: the vessel is still on the pad, untouched."""
 
 
@@ -258,11 +250,7 @@ class SatelliteFlightDirector:
     def _count_down(self, launch_ut: float, cancelled: Callable[[], bool] | None) -> None:
         """Wait on the pad for the launch window, showing what is left.
 
-        Time warp is driven step by step rather than with one blocking
-        jump, so the countdown can be shown (and cancelled) throughout: the
-        fastest rate that still leaves a couple of real seconds, slowing
-        down as the moment nears, and normal time for the last
-        ``LAUNCH_MARGIN`` seconds.
+        See ``application.countdown``.
 
         Args:
             launch_ut: Universal time of the lift-off.
@@ -271,35 +259,11 @@ class SatelliteFlightDirector:
         Raises:
             LaunchCancelled: When ``cancelled`` returned True.
         """
-        profile = self._profile
-        max_factor = self._game.max_rails_warp() if profile.warp else 0
-        factor = 0
-        t = self._read()
-        logger.info("Waiting for the launch window: %s", format_countdown(launch_ut - t.ut))
         try:
-            while t.ut < launch_ut:
-                if cancelled is not None and cancelled():
-                    raise LaunchCancelled(
-                        f"launch called off; {t.vessel} is still on the pad (recover it for "
-                        "its full cost, or run the script again)")
-                remaining = launch_ut - t.ut
-                wanted = countdown_warp_factor(remaining - LAUNCH_MARGIN, max_factor)
-                if wanted != factor:
-                    self._game.set_rails_warp(wanted)
-                    factor = wanted
-                rate = RAILS_WARP_RATES[factor]
-                warp = f"   (time warp {rate:,}x)" if factor else ""
-                self._game.show_countdown(f"Launch window: {format_countdown(remaining)}{warp}")
-                if self._on_countdown is not None:
-                    self._on_countdown(remaining, rate)
-                self._sleep(self._interval)
-                t = self._read()
-        finally:
-            if factor:
-                self._game.set_rails_warp(0)
-            self._game.show_countdown(None)
-            if self._on_countdown is not None:
-                self._on_countdown(0.0, 1)
+            count_down(self._game, launch_ut, self._vessel, self._profile.warp, self._sleep,
+                       self._interval, self._on_countdown, cancelled)
+        except CountdownCancelled as error:
+            raise LaunchCancelled(str(error)) from error
 
     def _circularize(self, t: FlightTelemetry) -> FlightTelemetry:
         """Raise the periapsis to the apoapsis, then deploy the equipment.
