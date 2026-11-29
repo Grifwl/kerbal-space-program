@@ -500,7 +500,8 @@ slots, and the last probe waits the laps it takes for the empty one.
 of game time away (default 60) and you are on one of the constellation's
 vessels, time warp gets there. Otherwise a game alarm is set
 `--alarm-lead` minutes before (default 5) and the script waits while you
-play. When the time comes:
+play. The alarm pauses the game, rings and shows its message; nothing is
+commanded until you unpause it. When the time comes:
 
 - on a vessel of the constellation: it goes ahead;
 - in the space center or the tracking station: it takes command of the

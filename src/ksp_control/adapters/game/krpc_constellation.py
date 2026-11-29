@@ -521,11 +521,21 @@ class KrpcConstellationGame(ConstellationGamePort):
             else:
                 alarm = space_center.AlarmManager.add_vessel_alarm(seconds, remote, title,
                                                                    description)
-            try:
-                alarm.warp_action = space_center.AlarmWarpAction.stop_warp
-            except RECOVERABLE_ERRORS as error:
-                if is_connection_problem(error):
-                    raise
+            # Pause the game, ring and show the message: the player may not
+            # be watching. Each setting is tried on its own, so one the game
+            # refuses does not lose the others (nor the alarm).
+            settings = (
+                ("warp_action", space_center.AlarmWarpAction.pause_game),
+                ("play_sound", True),
+                ("message_action", space_center.AlarmMessageAction.message),
+            )
+            for name, value in settings:
+                try:
+                    setattr(alarm, name, value)
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+                    logger.debug("Alarm setting %s refused: %s", name, error)
 
         self._call(act)
 
@@ -551,6 +561,14 @@ class KrpcConstellationGame(ConstellationGamePort):
         except GameUnavailableError as error:
             logger.debug("Alarms not removed: %s", error)
             return 0
+
+    def paused(self) -> bool:
+        """Tell whether the game is paused.
+
+        Returns:
+            True while paused.
+        """
+        return self._call(lambda conn: bool(conn.krpc.paused))
 
     def show(self, notice: Notice) -> None:
         """Show a message on the game screen; never fails.

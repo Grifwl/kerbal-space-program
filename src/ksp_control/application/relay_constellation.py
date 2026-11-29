@@ -1241,11 +1241,13 @@ class ConstellationDeployer:
         alarm_ut = act_ut - options.alarm_lead
         alarm_set = False
         offline = False
+        paused_noted = False
         while True:
             try:
                 now = self._game.ut()
                 scene = self._game.scene()
                 active = self._game.active_vessel() if scene is GameScene.FLIGHT else None
+                paused = self._game.paused()
             except GameUnavailableError as error:
                 if not offline:
                     logger.warning("The game does not answer (%s): waiting for it", error)
@@ -1255,6 +1257,15 @@ class ConstellationDeployer:
             if offline:
                 logger.info("The game answers again")
                 offline = False
+            if paused:
+                # The alarms pause the game: nothing can be commanded (a
+                # time warp would only wait) until the player unpauses it.
+                if not paused_noted:
+                    logger.info("The game is paused: unpause it to %s", label)
+                    paused_noted = True
+                self._sleep(options.poll)
+                continue
+            paused_noted = False
             if due_ut is not None and now > due_ut:
                 self._game.remove_alarms(alarm_title)
                 return False

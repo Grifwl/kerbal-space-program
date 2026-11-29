@@ -233,6 +233,10 @@ class SimGame(ConstellationGamePort):
     resonant_axis: float = 0.0
     approaches: dict[str, float] = field(default_factory=dict)
     last_sleep: float = 0.0
+    # Readings for which the game stays paused (as after an alarm), and
+    # whether anything tried to warp meanwhile.
+    pause_polls: int = 0
+    warped_while_paused: bool = False
     _measure_after: str | None = None
 
     # -- time --------------------------------------------------------------
@@ -447,6 +451,8 @@ class SimGame(ConstellationGamePort):
             self.vessels[self.active].pointing = None
 
     def warp_to(self, ut: float) -> None:
+        if self.pause_polls > 0:
+            self.warped_while_paused = True
         assert self.throttle == 0.0
         assert ut >= self.now - 1e-6
         self.warps.append(ut - self.now)
@@ -459,6 +465,12 @@ class SimGame(ConstellationGamePort):
 
     def remove_alarms(self, title_prefix: str) -> int:
         return 0
+
+    def paused(self) -> bool:
+        if self.pause_polls > 0:
+            self.pause_polls -= 1
+            return True
+        return False
 
     def show(self, notice: Notice) -> None:
         self.notices.append(notice)
@@ -578,6 +590,25 @@ def test_takes_command_from_the_space_center_when_the_alarm_rings():
     _check_ring(game, report)
     assert any(scene is GameScene.SPACE_CENTER for scene, _ in game.switches)
     assert game.alarms
+
+
+def test_a_paused_game_holds_every_command_until_unpaused(caplog):
+    caplog.set_level("INFO")
+    game = _game()
+    state = {"done": False}
+
+    def alarm_rings(sim: SimGame) -> None:
+        # The first alarm goes off: the game stays paused for a while.
+        if not state["done"] and sim.alarms and sim.now >= sim.alarms[-1][0]:
+            state["done"] = True
+            sim.pause_polls = 5
+
+    game.on_time = alarm_rings
+    report = _deployer(game, alarm_threshold=0.0).run()
+    _check_ring(game, report)
+    assert state["done"] and game.pause_polls == 0
+    assert not game.warped_while_paused
+    assert "The game is paused" in caplog.text
 
 
 def test_long_laps_set_an_alarm_instead_of_warping_and_can_stop_and_resume():

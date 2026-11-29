@@ -935,6 +935,9 @@ class ConstellationGamePort(ABC):
     def set_alarm(self, ut: float, vessel: str, title: str, description: str) -> None:
         """Create a game alarm (stock alarm clock) linked to a vessel.
 
+        When it goes off the game pauses, plays the alarm sound and shows
+        the message, so a player who is not watching does not miss it.
+
         Args:
             ut: Universal time when it goes off.
             vessel: Vessel it belongs to (the alarm offers to jump to it).
@@ -951,6 +954,14 @@ class ConstellationGamePort(ABC):
 
         Returns:
             How many were deleted.
+        """
+
+    @abstractmethod
+    def paused(self) -> bool:
+        """Tell whether the game is paused (an alarm pauses it).
+
+        Returns:
+            True while paused.
         """
 
     @abstractmethod
