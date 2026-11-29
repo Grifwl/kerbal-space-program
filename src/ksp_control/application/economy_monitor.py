@@ -146,6 +146,16 @@ class EconomyMonitorService:
                 self._status = MonitorStatus(False, str(error), now)
                 return []
 
+            # While a scene loads KSP may report every balance as zero for an
+            # instant (seen 2026-11-29 when a flight was reverted to the VAB).
+            # A career never really has funds, science and reputation all at
+            # zero once it had any of them, so such a reading is dropped
+            # altogether: not diffed (it would invent huge losses and gains)
+            # and not stored (it would draw a dip to zero on the charts).
+            if self._previous is not None and _blank(snapshot) and not _blank(self._previous):
+                logger.debug("Ignoring a reading with every balance at zero (scene loading)")
+                return []
+
             # A snapshot whose contracts are not trustworthy (read while a
             # scene was loading) is stored for the charts but never used for
             # the diff: comparing it would invent contract events, and the
@@ -330,6 +340,19 @@ class EconomyMonitorService:
             or sample.active_vessel != last.active_vessel
         )
         return changed or sample.taken_at - last.taken_at >= self._heartbeat
+
+
+def _blank(snapshot: GameSnapshot) -> bool:
+    """Tell whether a reading has every balance at exactly zero.
+
+    Args:
+        snapshot: The reading.
+
+    Returns:
+        True when funds, science and reputation are all zero.
+    """
+    resources = snapshot.resources
+    return resources.funds == 0 and resources.science == 0 and resources.reputation == 0
 
 
 def _describe(snapshot: GameSnapshot) -> str:

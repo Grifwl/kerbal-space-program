@@ -9,7 +9,7 @@ from ksp_control.adapters.persistence.sqlite_repository import SqliteEconomyRepo
 from ksp_control.adapters.web.app import create_app
 from ksp_control.application.economy_monitor import EconomyMonitorService
 from ksp_control.application.ports import GameTelemetryPort, GameUnavailableError
-from ksp_control.domain.model import GameSnapshot
+from ksp_control.domain.model import GameScene, GameSnapshot
 
 
 class ScriptedTelemetry(GameTelemetryPort):
@@ -81,6 +81,23 @@ def test_snapshot_without_contracts_is_not_double_counted():
         service.poll_once()
     events = repository.list_events()
     assert [e.kind.value for e in events] == ["contract_completed"]
+
+
+def test_a_reading_with_every_balance_at_zero_is_dropped():
+    """A scene change may read 0/0/0 for an instant: no events, no dip on the chart."""
+    from tests.test_ledger import snap
+
+    script = [
+        snap(0, 3_167_041, 109.5, 498.6, scene=GameScene.FLIGHT, vessel="Sonda"),
+        snap(1, 0, 0, 0, scene=GameScene.FLIGHT, vessel="Sonda", contracts=False),
+        snap(2, 3_167_041, 109.5, 498.6, scene=GameScene.EDITOR_VAB),
+    ]
+    repository = SqliteEconomyRepository(":memory:")
+    service = EconomyMonitorService(ScriptedTelemetry(script), repository)
+    for _ in script:
+        service.poll_once()
+    assert repository.list_events() == []
+    assert all(s.resources.funds > 0 for s in repository.list_samples())
 
 
 def test_samples_are_throttled_when_nothing_changes():
