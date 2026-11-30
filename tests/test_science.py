@@ -535,3 +535,37 @@ def test_campaign_recovers_the_kerbal_left_outside():
     result = campaign.run()
     assert "Jebediah Kerman" in recovery.recovered and "Rover" not in recovery.recovered
     assert result.flights[0].report.science[0].science == 30.0
+
+
+# ------------------------------------------------------ kRPC adapter
+
+
+def test_an_unreadable_experiment_is_reported_once_per_eva(monkeypatch, caplog):
+    """Read twice a second during an EVA, the same failure filled the log
+    (seen in game: about 25 lines in 10 s); a new EVA reports it again."""
+    import logging
+    from types import SimpleNamespace
+
+    from ksp_control.adapters.game import krpc_tourism
+    from ksp_control.adapters.game.krpc_connection import KrpcEndpoint
+
+    from krpc.services.krpc import NullReferenceException
+
+    class Broken:
+        @property
+        def available(self):
+            raise NullReferenceException("Object reference not set to an instance of an object")
+
+    outings = [SimpleNamespace(_object_id=1, parts=SimpleNamespace(experiments=[Broken()])),
+               SimpleNamespace(_object_id=2, parts=SimpleNamespace(experiments=[Broken()]))]
+    game = krpc_tourism.KrpcTourismGame(KrpcEndpoint("127.0.0.1", 50000))
+    monkeypatch.setattr(game, "_call", lambda action: action(None))
+    current = {"vessel": outings[0]}
+    monkeypatch.setattr(krpc_tourism, "_find_vessel", lambda conn, name, seen: current["vessel"])
+    with caplog.at_level(logging.INFO, logger=krpc_tourism.__name__):
+        for _ in range(5):
+            assert game.experiments("Jebediah Kerman") == []
+        current["vessel"] = outings[1]
+        game.experiments("Jebediah Kerman")
+    lines = [r for r in caplog.records if "left out" in r.getMessage()]
+    assert len(lines) == 2

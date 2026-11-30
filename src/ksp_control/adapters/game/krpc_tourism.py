@@ -195,6 +195,8 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
         self._panel: tuple[Any, Any] | None = None
         # Remote vessels kept by name (a kerbal on EVA; see _find_vessel).
         self._vessels_seen: dict[str, Any] = {}
+        # (remote vessel id, experiment index) already reported unreadable.
+        self._unreadable_experiments: set[tuple[str, int]] = set()
 
     # ---------------------------------------------------------- space center
 
@@ -1353,9 +1355,17 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
                 except RECOVERABLE_ERRORS as error:
                     if is_connection_problem(error):
                         raise
-                    logger.info("Experiment %d of %s left out: %s", index, vessel,
-                                str(error).splitlines()[0] if str(error) else
-                                type(error).__name__)
+                    # The experiments are read twice a second while a
+                    # kerbal is out, so the same failure came back about
+                    # 25 times in one EVA (seen in game): it is said once
+                    # per vessel, and each EVA is a new vessel (a new
+                    # remote id), so a later outing says it again.
+                    seen = (str(getattr(remote, "_object_id", id(remote))), index)
+                    level = logging.DEBUG if seen in self._unreadable_experiments else logging.INFO
+                    self._unreadable_experiments.add(seen)
+                    logger.log(level, "Experiment %d of %s left out: %s", index, vessel,
+                               str(error).splitlines()[0] if str(error) else
+                               type(error).__name__)
             return found
 
         return self._call(read)
