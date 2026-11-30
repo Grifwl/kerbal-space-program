@@ -59,6 +59,7 @@ from ksp_control.adapters.interrupt import TwoStepInterrupt
 from ksp_control.adapters.names import person_names
 from ksp_control.adapters.persistence.json_flight_turn import JsonFlightTurn
 from ksp_control.adapters.persistence.json_hatches import JsonHatchBook
+from ksp_control.adapters.persistence.json_science_spots import JsonScienceSpots
 from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
 from ksp_control.adapters.persistence.json_vessel_designs import JsonVesselDesigns
 from ksp_control.application.flight_turn import FlightTurn
@@ -162,6 +163,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="File where the place of each kind of part's hatch is kept, learnt "
                              "on rescue EVAs, so the craft turns its hatch to the kerbal "
                              "(default: data/hatches.json).")
+    parser.add_argument("--science-spots", default="data/science-spots.json",
+                        help="File where the spots (situation and biome) a kerbal already "
+                             "stepped out at for science are kept, so later runs do not send "
+                             "anyone out there again (default: data/science-spots.json; delete "
+                             "it to try them all again).")
     parser.add_argument("--flight-lock", default="data/flight-lock.json",
                         help="File shared by ksp-tourism, ksp-satellite and ksp-constellation to "
                              "take turns at the game: one flies while the others wait, and a "
@@ -351,7 +357,8 @@ def main(argv: list[str] | None = None) -> int:
                                      on_countdown=CountdownLine(),
                                      science_port=None if args.no_science else game,
                                      min_science=args.min_science, turn=turn,
-                                     hatches=JsonHatchBook(args.hatches))
+                                     hatches=JsonHatchBook(args.hatches),
+                                     science_spots=JsonScienceSpots(args.science_spots))
     options = CampaignOptions(
         craft=args.craft,
         target_funds=args.funds_target if args.funds_target is not None else math.inf,

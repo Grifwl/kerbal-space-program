@@ -263,6 +263,30 @@ class HatchBookPort(ABC):
         """
 
 
+class ScienceSpotsPort(ABC):
+    """Remembers the spots where a kerbal already stepped out for science.
+
+    A kerbal's experiments can only be read outside, so each spot is tried
+    once by going out; kept here, a spot is not tried again in later runs.
+    """
+
+    @abstractmethod
+    def done(self) -> set[str]:
+        """Read the spots already tried.
+
+        Returns:
+            Their keys (``domain.science.spot_key``).
+        """
+
+    @abstractmethod
+    def remember(self, keys: set[str]) -> None:
+        """Add spots to the ones already tried; never fails.
+
+        Args:
+            keys: Their keys.
+        """
+
+
 class VesselDesignsPort(ABC):
     """Remembers the craft design renamed vessels were launched from.
 

@@ -53,8 +53,10 @@ If it cannot get back in:
 
 A kerbal's experiments only exist outside, so whether going out pays is
 only known by doing it: the first visit to a spot sends the kerbal out,
-and the spot is then remembered for the rest of the run, whatever came of
-it (the launch pad is tried once per run, not once per flight).
+and the spot is then remembered, whatever came of it. With a
+``ScienceSpotsPort`` it is remembered between runs too (the launch pad,
+a biome under the parachutes: tried once for good); without it, for the
+rest of the run.
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ from ksp_control.application.ports import (
     NoticeLevel,
     NoticePlacement,
     SciencePort,
+    ScienceSpotsPort,
 )
 from ksp_control.domain.science import (
     MIN_SCIENCE,
@@ -138,7 +141,8 @@ class ScienceCollector:
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
                  bring_aboard: Callable[[str, str], None] | None = None,
-                 memory: SpotMemory | None = None) -> None:
+                 memory: SpotMemory | None = None,
+                 spots: ScienceSpotsPort | None = None) -> None:
         """Create the collector.
 
         Args:
@@ -150,6 +154,9 @@ class ScienceCollector:
                 (``RescueOperation.bring_aboard``); ``None``: the player is
                 asked to.
             memory: Spots already tried (a fresh one by default).
+            spots: Where the spots tried are kept between runs; those it
+                holds are added to ``memory`` at once. ``None``: only for
+                this run.
         """
         self._port = port
         self._min_science = min_science
@@ -157,6 +164,9 @@ class ScienceCollector:
         self._clock = clock
         self._bring_aboard = bring_aboard
         self._memory = memory if memory is not None else SpotMemory()
+        self._spots = spots
+        if spots is not None:
+            self._memory.done.update(spots.done())
         # Set by ``start_flight``.
         self._home = ""
         self._collected: set[str] = set()
@@ -458,8 +468,11 @@ class ScienceCollector:
             spot: Where the vessel is.
             moment: The moment of the flight.
         """
-        # Remembered first: whatever happens, this spot is not tried again.
-        self._memory.tried(spot)
+        # Remembered first: whatever happens, this spot is not tried again,
+        # in this run or the next ones.
+        keys = self._memory.tried(spot)
+        if self._spots is not None:
+            self._spots.remember(keys)
         logger.info("EVA for science %s (%s, %s): %s goes out", moment.value, spot.situation,
                     spot.biome, kerbal)
         try:

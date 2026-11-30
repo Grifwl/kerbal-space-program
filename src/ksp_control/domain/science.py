@@ -245,10 +245,15 @@ class SpotMemory:
         return [name for name in eva_experiments_at(spot.situation)
                 if spot_key(name, spot) not in self.done]
 
-    def tried(self, spot: ScienceSpot) -> None:
+    def tried(self, spot: ScienceSpot) -> set[str]:
         """Mark every kerbal's experiment of a spot as tried.
 
         Args:
             spot: Where the kerbal went out.
+
+        Returns:
+            The keys marked, to keep them beyond the run.
         """
-        self.done.update(spot_key(name, spot) for name in eva_experiments_at(spot.situation))
+        keys = {spot_key(name, spot) for name in eva_experiments_at(spot.situation)}
+        self.done.update(keys)
+        return keys

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 
 from ksp_control.application.ports import KerbalHold, Notice, SciencePort
+from ksp_control.adapters.persistence.json_science_spots import JsonScienceSpots
 from ksp_control.application.science_collection import Moment, ScienceCollector
 from ksp_control.application.tourism_campaign import CampaignOptions, TourismCampaign
 from ksp_control.domain.science import (
@@ -266,6 +267,30 @@ def test_in_space_the_kerbal_reports_at_the_hatch_and_boards():
     assert not collector.worth_stopping(Moment.SPACE)
     collector.collect(Moment.SPACE)
     assert port.exits == 1
+
+
+def test_spots_tried_in_an_earlier_run_send_nobody_out(tmp_path):
+    """Kept in the file, a spot is not tried again by the next run."""
+    spots = JsonScienceSpots(tmp_path / "spots.json")
+    first = FakeSciencePort()
+    _collector(first, spots=spots).collect(Moment.SPACE)
+    assert first.exits == 1
+    assert spots.done() == {"evaReport@KerbinInSpaceLowShores"}
+    # A new run, another flight over the same spot: nobody goes out.
+    second = FakeSciencePort()
+    collector = _collector(second, spots=JsonScienceSpots(tmp_path / "spots.json"))
+    assert not collector.worth_stopping(Moment.SPACE)
+    collector.collect(Moment.SPACE)
+    assert second.exits == 0
+
+
+def test_a_broken_spots_file_reads_as_empty(tmp_path, caplog):
+    path = tmp_path / "spots.json"
+    path.write_text("{not json", encoding="utf-8")
+    spots = JsonScienceSpots(path)
+    assert spots.done() == set()
+    spots.remember({"evaReport@KerbinFlyingLowWater"})
+    assert JsonScienceSpots(path).done() == {"evaReport@KerbinFlyingLowWater"}
 
 
 def test_on_the_ground_the_kerbal_samples_from_the_hatch_and_boards():

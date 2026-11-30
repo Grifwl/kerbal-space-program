@@ -633,9 +633,11 @@ stop anything.
   crew report can run again at the next place (the Science Jr. and the
   Goo cannot: they need a scientist to be reset).
 - The **EVA report** and the **surface sample** only exist while a kerbal
-  is outside, so the first visit to a place means stepping out to see;
-  the place is then remembered for the rest of the run (the launch pad is
-  tried once per run, not every flight). Only these need a kerbal: one
+  is outside, so the first visit to a place (situation and biome: under
+  the parachutes, every biome counts apart) means stepping out to see;
+  the place is then remembered for good, in `--science-spots` (default
+  `data/science-spots.json`), so later runs do not send anyone out there
+  again (delete the file to try every place again). Only these need a kerbal: one
   of the crew goes out, whatever their trade (pilot, scientist,
   engineer), or, on a rescue flight (no crew of its own), the rescued
   kerbal once aboard; never a tourist (the game does not let them).

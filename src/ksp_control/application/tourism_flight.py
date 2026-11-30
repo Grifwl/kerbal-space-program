@@ -114,6 +114,7 @@ from ksp_control.application.ports import (
     HatchBookPort,
     RescuePort,
     SciencePort,
+    ScienceSpotsPort,
     TourismGamePort,
 )
 from ksp_control.application.rescue_operation import BurnMissed, RescueOperation, RescuePlan
@@ -324,6 +325,7 @@ class TourismFlightDirector:
         turn: FlightTurn | None = None,
         park_after: float = PARK_AFTER,
         hatches: HatchBookPort | None = None,
+        science_spots: ScienceSpotsPort | None = None,
     ) -> None:
         """Create the director.
 
@@ -350,6 +352,9 @@ class TourismFlightDirector:
                 craft parks and gives the turn up (with ``turn``).
             hatches: Where the hatches of the parts seen are, kept between
                 runs for the rescues' EVAs; ``None``: learnt in each run.
+            science_spots: Where the spots a kerbal already stepped out
+                at for science are kept between runs; ``None``: each run
+                tries them again.
         """
         self._turn = turn
         self._park_after = park_after
@@ -361,7 +366,8 @@ class TourismFlightDirector:
         # One collector for the whole run: it remembers the spots tried.
         self._science = (None if science_port is None else ScienceCollector(
             science_port, min_science, sleep, clock,
-            bring_aboard=None if self._rescuer is None else self._rescuer.bring_aboard))
+            bring_aboard=None if self._rescuer is None else self._rescuer.bring_aboard,
+            spots=science_spots))
         # Set at the start of each flight that takes on rescues.
         self._rescues: tuple[RescuePlan, ...] = ()
         self._rescued: list[str] = []
