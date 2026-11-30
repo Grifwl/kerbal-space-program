@@ -215,6 +215,11 @@ class ScienceCollector:
                 self._eva(kerbal, spot, moment)
         except GameUnavailableError as error:
             logger.warning("Science %s interrupted: %s", moment.value, error)
+        except Exception:  # noqa: BLE001 - science must never end a flight
+            # Gathering science is a bonus: an unforeseen failure here once
+            # stopped the whole flight under the parachutes (seen in game).
+            # It is logged in full and the flight goes on.
+            logger.exception("Science %s interrupted by an unexpected error", moment.value)
         finally:
             self._back_home()
         if len(self._results) > gathered:
@@ -371,13 +376,18 @@ class ScienceCollector:
             # Falling: the parachute first, the experiments on the way down.
             logger.warning("%s did not catch the pod: opening the personal parachute", kerbal)
             self._port.deploy_kerbal_chute()
-            self._run_kerbal(eva)
             self._left_out.append(eva)
+            self._run_kerbal(eva)
             return
         # At the hatch, holding on: whatever the game allows from there (a
-        # surface sample too, beside a landed pod).
-        self._run_kerbal(eva)
-        self._return(kerbal, moment)
+        # surface sample too, beside a landed pod). The kerbal comes back
+        # in whatever happens to the experiments: a failed reading once
+        # left it outside, holding the hatch under the parachutes, with
+        # nobody to bring it in (seen in game).
+        try:
+            self._run_kerbal(eva)
+        finally:
+            self._return(kerbal, moment)
 
     def _run_kerbal(self, eva: str) -> None:
         """Run the kerbal's experiments that pay.

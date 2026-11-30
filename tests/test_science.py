@@ -284,6 +284,23 @@ def test_under_the_parachutes_a_falling_kerbal_opens_its_own():
     assert collector.left_out == (PILOT,) and port.active == HOME
 
 
+def test_a_failed_reading_outside_still_brings_the_kerbal_back_and_the_flight_goes_on():
+    """Seen in game: kRPC threw reading the kerbal's experiments under the chutes."""
+    port = FakeSciencePort(spot=ScienceSpot("Kerbin", "FlyingLow", "Grasslands", 400.0))
+    readings = port.experiments
+
+    def failing(vessel: str) -> list[ExperimentState]:
+        if vessel == PILOT:
+            raise TypeError("Object reference not set to an instance of an object")
+        return readings(vessel)
+
+    port.experiments = failing
+    collector = _collector(port)
+    collector.collect(Moment.AIR)              # no exception: the flight goes on
+    assert PILOT in port.crew_aboard and port.active == HOME
+    assert collector.left_out == ()
+
+
 def test_under_the_parachutes_a_kerbal_that_cannot_board_holds_on_for_the_player():
     """Boarding refused: it never lets go; the player is asked to board it."""
     port = FakeSciencePort(spot=ScienceSpot("Kerbin", "FlyingLow", "Shores", 800.0),

@@ -1326,8 +1326,21 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
             remote = _find_vessel(conn, vessel, self._vessels_seen)
             if remote is None:
                 return []
-            return [_experiment_state(index, experiment)
-                    for index, experiment in enumerate(remote.parts.experiments)]
+            found = []
+            for index, experiment in enumerate(remote.parts.experiments):
+                # One experiment the game cannot describe must not hide the
+                # others: kRPC threw a NullReferenceException reading
+                # ``available`` of one of a kerbal's EVA experiments, under
+                # the parachutes (seen in game). It is left out.
+                try:
+                    found.append(_experiment_state(index, experiment))
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+                    logger.info("Experiment %d of %s left out: %s", index, vessel,
+                                str(error).splitlines()[0] if str(error) else
+                                type(error).__name__)
+            return found
 
         return self._call(read)
 

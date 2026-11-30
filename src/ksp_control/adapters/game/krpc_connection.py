@@ -21,10 +21,32 @@ from ksp_control.domain.model import GameScene
 
 logger = logging.getLogger(__name__)
 
+try:
+    # The exceptions the server's own code throws are rebuilt by the client
+    # on top of Python built-ins that the tuple below would otherwise miss:
+    # a NullReferenceException, for one, is a TypeError (seen in game,
+    # reading ``Experiment.available`` of a kerbal on EVA). Imported here
+    # only if kRPC is installed, as the rest of this module needs none.
+    from krpc.services.krpc import (
+        DivideByZeroException,
+        IndexOutOfRangeException,
+        KeyNotFoundException,
+        NotSupportedException,
+        NullReferenceException,
+    )
+
+    _SERVER_ERRORS: tuple[type[BaseException], ...] = (
+        DivideByZeroException, IndexOutOfRangeException, KeyNotFoundException,
+        NotSupportedException, NullReferenceException)
+except ImportError:  # pragma: no cover - kRPC missing: no server to fail
+    _SERVER_ERRORS = ()
+
 # Exceptions raised by kRPC when the server is unreachable or a call fails.
 # OSError covers sockets; RuntimeError covers krpc.error.RPCError and the
-# "procedure not available in this game scene" errors.
-RECOVERABLE_ERRORS = (ConnectionError, OSError, RuntimeError, EOFError, ValueError)
+# "procedure not available in this game scene" errors; the server-side
+# exceptions above cover the game's own failures.
+RECOVERABLE_ERRORS = (ConnectionError, OSError, RuntimeError, EOFError,
+                      ValueError) + _SERVER_ERRORS
 
 # On-screen message colours (RGBA) per meaning.
 NOTICE_COLOURS = {
