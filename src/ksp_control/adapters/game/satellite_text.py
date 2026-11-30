@@ -13,9 +13,11 @@ Spanish KSP 1.12; the Spanish localization even labels the inclination in
     Longitud del Nodo Ascendente: 107.1 grados
 
 Angles are rounded to a tenth of a degree, far finer than what the game
-tolerates (see ``domain.satellite``). The argument of periapsis is not in
-the text; the game only checks it on orbits more eccentric than the
-mission flies.
+tolerates (see ``domain.satellite``). Some contracts add a last line,
+"Argumento del Periapsis: 333.9 grados" ("Argument of Periapsis"), which
+is not read: the game only checks it on orbits more eccentric than the
+mission flies. Its label also contains "Periapsis", so it is skipped
+before the labels are matched.
 
 A contract to move a vessel already in space names it in its title
 ("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
@@ -49,7 +51,7 @@ def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
 
     Labels are recognised in Spanish and English by a key word: apoapsis,
     periapsis, inclination ("inclin"), and the ascending node ("nodo" /
-    "node").
+    "node"). The argument of periapsis ("argum") is ignored.
 
     Args:
         notes: Notes of the orbit objective.
@@ -63,6 +65,9 @@ def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
         if match is None:
             continue
         label = match["label"].casefold()
+        if "argum" in label:
+            # "Argumento del Periapsis": not the periapsis altitude.
+            continue
         try:
             value = parse_number(match["value"].strip())
         except ValueError:

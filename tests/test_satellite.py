@@ -252,6 +252,17 @@ def test_orbit_text_is_read_in_spanish_and_english(notes):
     assert text == TargetOrbit(10_568_990.0, 9_937_672.0, 5.4, 107.1)
 
 
+def test_the_argument_of_periapsis_is_not_the_periapsis():
+    """Seen in game on a contract to move "Sonda": the last line used to
+    overwrite the periapsis with 333.9 m."""
+    notes = ("\nEspecificaciones de la Órbita:\nApoapsis: 25,523,438 metros\n"
+             "Periapsis: 22,912,421 metros\nInclinación: 22.7 metros\n\n"
+             "Longitud del Nodo Ascendente: 311.6 grados\nArgumento del Periapsis: 333.9 grados")
+    assert parse_orbit_text(notes) == TargetOrbit(25_523_438.0, 22_912_421.0, 22.7, 311.6)
+    english = NOTES_EN + "\nArgument of Periapsis: 90 degrees"
+    assert parse_orbit_text(english).periapsis == 9_937_672.0
+
+
 def test_text_without_an_orbit_is_not_an_orbit():
     assert parse_orbit_text("Construye sonda no tripulada que tenga antena") is None
     assert parse_orbit_text(None) is None
