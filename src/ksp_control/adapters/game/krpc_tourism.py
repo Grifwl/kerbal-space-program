@@ -1409,28 +1409,32 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
         """Collect every result into the vessel's experiment storage units.
 
         Triggers "Collect All" (``CollectAllEvent`` of
-        ``ModuleScienceContainer``) where the game shows it: on an
-        Experiment Storage Unit, not on a command pod, whose container is
-        for kerbals on EVA only.
+        ``ModuleScienceContainer``) on ONE storage unit only. The game
+        shows that event on every container, command pods and crew cabins
+        too, and each one takes the results from all the others: triggered
+        on all of them, the results ended up in the last crew cabin and the
+        Experiment Storage Unit showed none (seen in game). A storage unit
+        is told apart by holding no crew.
 
         Args:
             vessel: Its name.
 
         Returns:
-            How many storage units collected.
+            1 when a storage unit collected, 0 when the vessel has none.
         """
         def act(conn: Any) -> int:
             remote = _find_vessel(conn, vessel, self._vessels_seen)
             if remote is None:
                 return 0
-            stored = 0
             for module in remote.parts.modules_with_name("ModuleScienceContainer"):
+                if int(module.part.crew_capacity) > 0:
+                    continue
                 event = next((e for e in module.event_list
                               if str(e.name) == "CollectAllEvent" and bool(e.visible)), None)
                 if event is not None:
                     event.trigger()
-                    stored += 1
-            return stored
+                    return 1
+            return 0
 
         return int(self._call(act))
 

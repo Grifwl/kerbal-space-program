@@ -1433,7 +1433,7 @@ class SciencePort(ABC):
 
     @abstractmethod
     def store_experiments(self, vessel: str) -> int:
-        """Collect every result of the vessel into its experiment storage units.
+        """Collect every result of the vessel into one experiment storage unit.
 
         What the player does with "Collect All" on an Experiment Storage
         Unit: the experiments are emptied, so the ones that can run again
@@ -1443,7 +1443,7 @@ class SciencePort(ABC):
             vessel: Its name.
 
         Returns:
-            How many storage units collected (0 without any).
+            1 when a storage unit collected, 0 without any.
         """
 
     @abstractmethod
