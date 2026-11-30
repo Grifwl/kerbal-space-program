@@ -31,6 +31,7 @@ monitor infers them by comparing consecutive readings:
 | Funds drop when entering flight, or while the vessel is still on the pad | Vessel launch |
 | Funds rise when leaving flight for the editor | Launch reverted (refund) |
 | Funds rise when leaving flight for the space center / tracking station | Vessel recovery |
+| The game time goes back (a flight reverted, an older save loaded) | Everything recorded after that time is discarded (see below) |
 | Anything else | Other (milestones, facilities, R&D, strategies…) |
 
 Many contracts (tourism, rescues…) pay per objective rather than on
@@ -102,8 +103,17 @@ Vessels missing from the file are grouped by their own name.
 - Events are detected between two readings (every 2 s by default). If two
   things happen in the same interval, the contract amounts are still exact,
   but the rest is merged into a single event.
-- Quickloads and "revert to launch" undo money. The monitor records those as
-  reverted contracts or "Other", so the totals stay correct.
+- Reverts and loads: when a reading's game time is earlier than the latest
+  one seen, the game went back in time (a flight reverted to the launch or
+  the editor, a quickload, an older save). Every sample, ledger event and
+  paid objective later than that time is deleted, since none of it happened
+  any more, and the reading becomes the new reference without being
+  compared with the last one (which would invent cancelled contracts and
+  odd expenses). What the deleted records do not explain (an event booked a
+  little after the moment it really happened, say) is settled as one
+  "Difference after going back in time" event, so the totals stay correct.
+  A revert to the editor is only noticed on leaving it: the editor still
+  reports the game time of the flight.
 - Use a separate `--db` file per career. Mixing saves in one database
   produces large, meaningless jumps.
 

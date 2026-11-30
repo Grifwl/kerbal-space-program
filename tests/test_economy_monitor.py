@@ -100,6 +100,72 @@ def test_a_reading_with_every_balance_at_zero_is_dropped():
     assert all(s.resources.funds > 0 for s in repository.list_samples())
 
 
+def test_a_revert_discards_what_came_after_it():
+    """Revert to the editor: the flight's records go, nothing fake is booked."""
+    from dataclasses import replace
+
+    from tests.test_ledger import ORBIT, snap
+
+    def at(ut, *args, **kwargs):
+        return replace(snap(0, *args, **kwargs), universal_time=ut)
+
+    # Contracts are only trusted when two readings in a row agree.
+    script = [
+        at(0, 100_000, active=(ORBIT,)), at(10, 100_000, active=(ORBIT,)),
+        at(100, 88_000, scene=GameScene.FLIGHT, vessel="Rocket", active=(ORBIT,)),
+        at(110, 88_000, scene=GameScene.FLIGHT, vessel="Rocket", active=(ORBIT,)),
+        at(200, 118_000, 8, 15, scene=GameScene.FLIGHT, vessel="Rocket", completed=(ORBIT,)),
+        at(210, 118_000, 8, 15, scene=GameScene.FLIGHT, vessel="Rocket", completed=(ORBIT,)),
+        # Reverted to the editor: the game is back before the launch.
+        at(50, 100_000, scene=GameScene.EDITOR_VAB, active=(ORBIT,)),
+        at(60, 100_000, scene=GameScene.EDITOR_VAB, active=(ORBIT,)),
+    ]
+    repository = SqliteEconomyRepository(":memory:")
+    service = EconomyMonitorService(ScriptedTelemetry(script), repository)
+    for _ in script[:6]:
+        service.poll_once()
+    assert [e.kind.value for e in repository.list_events()][::-1] == [
+        "vessel_launched", "contract_completed"]
+    for _ in script[6:]:
+        service.poll_once()
+    # The launch and the completion are gone, and nothing fake replaced them.
+    assert repository.list_events() == []
+    assert all(s.universal_time <= 60.0 for s in repository.list_samples())
+    assert repository.last_sample().resources.funds == 100_000
+    # The contract can still be completed later, and is booked once.
+    service._telemetry = ScriptedTelemetry([
+        at(500, 130_000, 8, 15, completed=(ORBIT,)), at(510, 130_000, 8, 15, completed=(ORBIT,))])
+    service.poll_once()
+    service.poll_once()
+    assert [e.kind.value for e in repository.list_events()] == ["contract_completed"]
+
+
+def test_paid_objectives_come_back_or_go_with_a_rollback(tmp_path):
+    repository = SqliteEconomyRepository(tmp_path / "career.sqlite")
+    repository.add_paid_objectives({("orbit", 0)}, 100.0)
+    repository.add_paid_objectives({("orbit", 1)}, 200.0)
+    repository.forget_contract_objectives("orbit", 300.0)   # the contract finished
+    assert repository.paid_objectives() == set()
+    repository.rollback(250.0)                 # back before it finished
+    assert repository.paid_objectives() == {("orbit", 0), ("orbit", 1)}
+    repository.rollback(150.0)                 # back before the second payment
+    assert repository.paid_objectives() == {("orbit", 0)}
+
+
+def test_an_older_database_gets_the_new_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite"
+    with sqlite3.connect(path) as old:
+        old.execute("CREATE TABLE paid_objectives (contract TEXT NOT NULL, objective INTEGER "
+                    "NOT NULL, PRIMARY KEY (contract, objective))")
+        old.execute("INSERT INTO paid_objectives VALUES ('orbit', 0)")
+    repository = SqliteEconomyRepository(path)
+    assert repository.paid_objectives() == {("orbit", 0)}
+    repository.rollback(0.0)                   # rows from before carry no time: kept
+    assert repository.paid_objectives() == {("orbit", 0)}
+
+
 def test_samples_are_throttled_when_nothing_changes():
     """Identical readings are only stored once per heartbeat."""
     from tests.test_ledger import snap

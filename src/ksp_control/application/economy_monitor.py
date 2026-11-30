@@ -114,11 +114,18 @@ class EconomyMonitorService:
         self._analyzer = analyzer or LedgerAnalyzer()
         self._heartbeat = heartbeat
         self._previous: GameSnapshot | None = None
+        # Latest game time seen: a reading before it means the game went
+        # back in time (a revert or an older save loaded).
+        last = repository.last_sample()
+        self._latest_ut: float | None = None if last is None else last.universal_time
         self._last_read_contracts: ContractBook | None = None
         # Objectives already paid, kept across restarts: kRPC does not always
         # flag paid objectives as completed, and a completion must not pay
         # them a second time.
         self._paid_objectives = repository.paid_objectives()
+        # Set when the game went back in time, until the next trusted
+        # reading settles the difference.
+        self._rewound = False
         self._status = MonitorStatus()
         self._lock = threading.Lock()
 
@@ -156,6 +163,17 @@ class EconomyMonitorService:
                 logger.debug("Ignoring a reading with every balance at zero (scene loading)")
                 return []
 
+            # Back in time: a flight reverted (to the launch or the editor) or
+            # an older save loaded. What was recorded after that moment did
+            # not happen any more: it is deleted, and the reading becomes the
+            # new reference without being compared with the last one (which
+            # would invent cancelled contracts and odd expenses).
+            rewound = (self._latest_ut is not None
+                       and snapshot.universal_time < self._latest_ut - REWIND_TOLERANCE)
+            if rewound:
+                self._rewind(snapshot)
+            self._latest_ut = snapshot.universal_time
+
             # A snapshot whose contracts are not trustworthy (read while a
             # scene was loading) is stored for the charts but never used for
             # the diff: comparing it would invent contract events, and the
@@ -166,7 +184,8 @@ class EconomyMonitorService:
             if self._contracts_trusted(snapshot):
                 snapshot = self._with_paid_objectives(snapshot)
                 if self._previous is None:
-                    events = self._offline_changes(snapshot)
+                    events = self._offline_changes(snapshot, after_rewind=self._rewound)
+                    self._rewound = False
                     if events:
                         self._repository.add_events(events)
                 else:
@@ -256,24 +275,44 @@ class EconomyMonitorService:
                 EventKind.CONTRACT_CANCELLED,
             ):
                 # Finished: a future contract with identical terms starts clean.
-                self._repository.forget_contract_objectives(event.contract)
+                self._repository.forget_contract_objectives(event.contract,
+                                                            event.universal_time)
                 self._paid_objectives = {
                     item for item in self._paid_objectives if item[0] != event.contract
                 }
         if new:
-            self._repository.add_paid_objectives(new)
+            ut = max(event.universal_time for event in events)
+            self._repository.add_paid_objectives(new, ut)
             self._paid_objectives |= new
 
-    def _offline_changes(self, snapshot: GameSnapshot) -> list[LedgerEvent]:
+    def _rewind(self, snapshot: GameSnapshot) -> None:
+        """Forget what was recorded after the game went back in time.
+
+        Args:
+            snapshot: The first reading after going back.
+        """
+        samples, events = self._repository.rollback(snapshot.universal_time)
+        self._paid_objectives = self._repository.paid_objectives()
+        self._previous = None
+        self._rewound = True
+        logger.warning("The game went back in time (from UT %.0f to %.0f: a revert or a load): "
+                       "%d sample(s) and %d event(s) after it discarded", self._latest_ut,
+                       snapshot.universal_time, samples, events)
+
+    def _offline_changes(self, snapshot: GameSnapshot,
+                         after_rewind: bool = False) -> list[LedgerEvent]:
         """Account for what changed while the monitor was not running.
 
         When the monitor restarts on an existing history, the balances may
         have moved in the meantime. Recording the difference keeps the
         invariant "the ledger adds up to the change in balances", and makes
-        the gap visible instead of silently losing it.
+        the gap visible instead of silently losing it. After going back in
+        time, the same settles what the deleted records do not explain
+        (a revert to the launch keeps the vessel paid, say).
 
         Args:
             snapshot: First trusted snapshot after (re)starting.
+            after_rewind: Whether the game just went back in time.
 
         Returns:
             One OTHER event, or nothing when the balances did not change.
@@ -289,7 +328,8 @@ class EconomyMonitorService:
                 occurred_at=snapshot.taken_at,
                 universal_time=snapshot.universal_time,
                 kind=EventKind.OTHER,
-                description="Changes while the monitor was not running",
+                description=("Difference after going back in time (revert or load)"
+                             if after_rewind else "Changes while the monitor was not running"),
                 delta=delta,
             )
         ]
@@ -340,6 +380,11 @@ class EconomyMonitorService:
             or sample.active_vessel != last.active_vessel
         )
         return changed or sample.taken_at - last.taken_at >= self._heartbeat
+
+
+# Game seconds a reading may lag behind the latest one without counting as
+# going back in time (readings of one moment can differ a little).
+REWIND_TOLERANCE = 1.0
 
 
 def _blank(snapshot: GameSnapshot) -> bool:

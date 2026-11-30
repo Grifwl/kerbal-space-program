@@ -120,19 +120,40 @@ class EconomyRepositoryPort(ABC):
         """
 
     @abstractmethod
-    def add_paid_objectives(self, objectives: set[tuple[str, int]]) -> None:
+    def add_paid_objectives(self, objectives: set[tuple[str, int]], ut: float) -> None:
         """Remember contract objectives that have been paid.
 
         Args:
             objectives: ``(contract key, objective index)`` pairs.
+            ut: Game time of the payment.
         """
 
     @abstractmethod
-    def forget_contract_objectives(self, contract_key: str) -> None:
+    def forget_contract_objectives(self, contract_key: str, ut: float) -> None:
         """Drop the paid objectives of a contract that is finished.
+
+        They are only set aside, with the game time, so that going back to
+        before that time (``rollback``) brings them back.
 
         Args:
             contract_key: Key of the contract.
+            ut: Game time the contract finished.
+        """
+
+    @abstractmethod
+    def rollback(self, ut: float) -> tuple[int, int]:
+        """Undo everything recorded after a game time.
+
+        Called when the game goes back in time (a flight reverted, an older
+        save loaded): what happened later did not happen any more.
+        Samples, events and paid objectives later than ``ut`` are deleted;
+        objectives set aside later than ``ut`` come back.
+
+        Args:
+            ut: Game time to go back to.
+
+        Returns:
+            How many samples and how many events were deleted.
         """
 
     @abstractmethod

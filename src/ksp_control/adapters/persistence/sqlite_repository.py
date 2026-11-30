@@ -47,9 +47,18 @@ CREATE INDEX IF NOT EXISTS samples_taken_at ON samples (taken_at);
 CREATE TABLE IF NOT EXISTS paid_objectives (
     contract    TEXT    NOT NULL,
     objective   INTEGER NOT NULL,
+    ut          REAL,
+    finished_ut REAL,
     PRIMARY KEY (contract, objective)
 );
 """
+
+# Columns added to tables of older databases (``ALTER TABLE`` when missing).
+# Rows from before have no game time: they are never rolled back.
+_MIGRATIONS = (
+    ("paid_objectives", "ut", "REAL"),
+    ("paid_objectives", "finished_ut", "REAL"),
+)
 
 
 class SqliteEconomyRepository(EconomyRepositoryPort):
@@ -76,6 +85,10 @@ class SqliteEconomyRepository(EconomyRepositoryPort):
         self._lock = threading.Lock()
         with self._lock, self._conn:
             self._conn.executescript(_SCHEMA)
+            for table, column, kind in _MIGRATIONS:
+                columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def add_sample(self, sample: ResourceSample) -> None:
         """Store one point of the balance history.
@@ -158,29 +171,54 @@ class SqliteEconomyRepository(EconomyRepositoryPort):
             ``(contract key, objective index)`` pairs.
         """
         return {(row["contract"], row["objective"]) for row in self._query(
-            "SELECT contract, objective FROM paid_objectives"
+            "SELECT contract, objective FROM paid_objectives WHERE finished_ut IS NULL"
         )}
 
-    def add_paid_objectives(self, objectives: set[tuple[str, int]]) -> None:
+    def add_paid_objectives(self, objectives: set[tuple[str, int]], ut: float) -> None:
         """Remember contract objectives that have been paid.
+
+        An objective set aside earlier (its contract finished, and a new
+        contract with the same terms now pays it) starts afresh.
 
         Args:
             objectives: ``(contract key, objective index)`` pairs.
+            ut: Game time of the payment.
         """
         with self._lock, self._conn:
             self._conn.executemany(
-                "INSERT OR IGNORE INTO paid_objectives (contract, objective) VALUES (?, ?)",
-                sorted(objectives),
+                "INSERT OR REPLACE INTO paid_objectives (contract, objective, ut, finished_ut)"
+                " VALUES (?, ?, ?, NULL)",
+                [(contract, objective, ut) for contract, objective in sorted(objectives)],
             )
 
-    def forget_contract_objectives(self, contract_key: str) -> None:
-        """Drop the paid objectives of a contract that is finished.
+    def forget_contract_objectives(self, contract_key: str, ut: float) -> None:
+        """Set aside the paid objectives of a contract that is finished.
 
         Args:
             contract_key: Key of the contract.
+            ut: Game time the contract finished.
         """
         with self._lock, self._conn:
-            self._conn.execute("DELETE FROM paid_objectives WHERE contract = ?", (contract_key,))
+            self._conn.execute(
+                "UPDATE paid_objectives SET finished_ut = ? WHERE contract = ?"
+                " AND finished_ut IS NULL", (ut, contract_key))
+
+    def rollback(self, ut: float) -> tuple[int, int]:
+        """Undo everything recorded after a game time.
+
+        Args:
+            ut: Game time to go back to.
+
+        Returns:
+            How many samples and how many events were deleted.
+        """
+        with self._lock, self._conn:
+            samples = self._conn.execute("DELETE FROM samples WHERE ut > ?", (ut,)).rowcount
+            events = self._conn.execute("DELETE FROM events WHERE ut > ?", (ut,)).rowcount
+            self._conn.execute("DELETE FROM paid_objectives WHERE ut > ?", (ut,))
+            self._conn.execute(
+                "UPDATE paid_objectives SET finished_ut = NULL WHERE finished_ut > ?", (ut,))
+        return samples, events
 
     def list_events(self, limit: int | None = None) -> list[LedgerEvent]:
         """Return ledger events, newest first.
