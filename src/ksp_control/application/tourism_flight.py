@@ -67,7 +67,9 @@ go on as a plain orbital one.
 
 With a ``ScienceCollector`` (``science_port``), the flight also gathers
 the science within reach at its calm moments: on the launch pad before the
-ignition, in orbit once the tourists' orbit is counted, after the deorbit
+ignition, during the ascent (the craft's own experiments, started every
+few seconds without ever holding up the steering), in orbit once the
+tourists' orbit is counted, after the deorbit
 burn when the reentry is still minutes away, under the parachutes once
 they hold the capsule slow (the physics warp stops meanwhile) and on the
 ground. A crew member may step out for the EVA report and the surface
@@ -149,6 +151,10 @@ GEAR_SPEED = 100.0
 AIR_SCIENCE_SPEED = 15.0
 # Real seconds between two looks at the science under the parachutes.
 AIR_SCIENCE_INTERVAL = 5.0
+# Real seconds between two looks at the science during the ascent: each
+# reads every experiment of the craft (tens of RPCs), and a layer of air
+# takes far longer than this to cross.
+CLIMB_SCIENCE_INTERVAL = 2.0
 # A kerbal only goes out in space with at least this long before the
 # reentry, in game seconds.
 SPACE_SCIENCE_TIME = 300.0
@@ -410,6 +416,7 @@ class TourismFlightDirector:
         released = False
         gear_down = False
         next_air_science = -math.inf
+        next_climb_science = -math.inf
         pitch = 90.0
         reached_space = False
         reached_orbit = False
@@ -449,6 +456,7 @@ class TourismFlightDirector:
                 if reached_space and (not orbital or throttle == 0.0 or t.vertical_speed < 0):
                     self._game.set_throttle(0.0)
                     throttle = 0.0
+                    self._end_climb_science()
                     if orbital:
                         reached_orbit, delta_v_orbit = self._orbit(t, orbit_visited)
                         t = self._read_own()
@@ -460,6 +468,7 @@ class TourismFlightDirector:
                     self._game.set_throttle(0.0)
                     logger.warning("Out of thrust at %.0f m without reaching space", t.altitude)
                     self._game.hold_retrograde()
+                    self._end_climb_science()
                     phase = Phase.REENTRY
                     continue
                 if not orbital:
@@ -509,6 +518,11 @@ class TourismFlightDirector:
                     logger.info("Staging: activating stage %d", t.current_stage - 1)
                     self._do_stage()
                     ascent_stagings += 1
+                # Science on the way up, last: the controls above come first
+                # in every reading, and the collector never waits.
+                if self._science is not None and self._clock() >= next_climb_science:
+                    next_climb_science = self._clock() + CLIMB_SCIENCE_INTERVAL
+                    self._science.climb()
 
             elif phase is Phase.SPACE:
                 if self._jettison(t):
@@ -813,6 +827,11 @@ class TourismFlightDirector:
         delta_v = -min(propulsion.delta_v, max(2 * abs(estimate), 50.0))
         self._burn("Deorbit", burn_at, delta_v, propulsion,
                    stop=lambda r: r.periapsis <= profile.deorbit_periapsis)
+
+    def _end_climb_science(self) -> None:
+        """Settle the science started during the ascent, if any."""
+        if self._science is not None:
+            self._science.end_climb()
 
     def _collect_science(self, moment: Moment) -> None:
         """Gather the science within reach, outside the flight's timeout.

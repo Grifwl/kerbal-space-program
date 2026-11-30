@@ -534,6 +534,13 @@ Unless `--no-science` is given, every flight also gathers the science it
 can reach, at the moments when the vessel is calm enough for it:
 
 - **on the launch pad**, before the ignition;
+- **during the ascent**, the craft's own experiments only (nobody goes
+  out): every 2 seconds the script starts those that pay where the rocket
+  is, and at a later look takes their results, closes their doors and
+  stores them, without ever holding up the steering. The Science Jr.
+  runs at the first place where it pays, since it can only run once per
+  flight; once the ascent no longer pays, the next flights run it in
+  space;
 - **in space**: in orbit once the tourists' orbit is counted, and again
   after the deorbit burn when the reentry is still five minutes away or
   more (two different places over Kerbin);

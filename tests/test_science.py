@@ -123,12 +123,20 @@ class FakeSciencePort(SciencePort):
     open_doors: set[str] = field(default_factory=set)
     storage_unit: bool = False
     stored: int = 0
+    # Readings of the experiments before a run's result shows (0: at once).
+    data_delay: int = 0
+    _delayed: dict[str, int] = field(default_factory=dict)
 
     def science_spot(self) -> ScienceSpot | None:
         return self.spot
 
     def experiments(self, vessel: str) -> list[ExperimentState]:
         if vessel == HOME:
+            for key in list(self._delayed):
+                self._delayed[key] -= 1
+                if self._delayed[key] <= 0:
+                    del self._delayed[key]
+                    self.pod[key] = replace(self.pod[key], has_data=True, data_value=5.0)
             return list(self.pod.values())
         if vessel != PILOT or self.hold is None:
             return []
@@ -146,7 +154,11 @@ class FakeSciencePort(SciencePort):
         self.runs.append((vessel, key))
         if vessel == HOME:
             assert not self.pod[key].has_data, "an experiment holding a result cannot run"
-            self.pod[key] = replace(self.pod[key], has_data=True, data_value=5.0)
+            assert key not in self._delayed, "an experiment already running cannot run"
+            if self.data_delay:
+                self._delayed[key] = self.data_delay
+            else:
+                self.pod[key] = replace(self.pod[key], has_data=True, data_value=5.0)
             if self.pod[key].name == "mobileMaterialsLab":
                 self.open_doors.add(key)
         else:
@@ -162,8 +174,12 @@ class FakeSciencePort(SciencePort):
         if not self.storage_unit:
             return 0
         self.stored += 1
-        # Collected: the experiments are empty again.
-        self.pod = {k: replace(e, has_data=False, data_value=0.0) for k, e in self.pod.items()}
+        # Collected: the experiments are empty again, but the ones that
+        # can only run once are used up (seen in game: the Science Jr.).
+        self.pod = {k: replace(e, has_data=False, data_value=0.0,
+                               inoperable=e.inoperable or (e.has_data
+                                                           and e.name == "mobileMaterialsLab"))
+                    for k, e in self.pod.items()}
         return 1
 
     def eva_crew(self, vessel: str) -> list[str]:
@@ -361,6 +377,66 @@ def test_the_craft_experiments_are_stored_and_closed():
     assert [key for _, key in port.runs].count("0") == 2
 
 
+def test_during_the_ascent_experiments_start_without_waiting():
+    """Started at the first place that pays, settled at a later look: results
+    booked, doors closed, stored; the materials study used up for the flight."""
+    port = FakeSciencePort(
+        spot=ScienceSpot("Kerbin", "FlyingLow", "Shores", 3_000.0),
+        storage_unit=True, data_delay=2,
+        pod={"0": ExperimentState("0", "crewReport", "Crew Report", True,
+                                  subject=subject("crew@low", cap=5.0)),
+             "1": ExperimentState("1", "crewReport", "Crew Report", True,
+                                  subject=subject("crew@low", cap=5.0)),
+             "2": ExperimentState("2", "mobileMaterialsLab", "Materials Study", True,
+                                  subject=subject("mat@low", cap=40.0))})
+    waits: list[float] = []
+    collector = _collector(port, on_sleep=lambda: waits.append(1.0))
+    collector.climb()
+    # One crew report per subject (two cabins share it); nobody went out.
+    assert port.runs == [(HOME, "0"), (HOME, "2")] and port.exits == 0
+    assert collector.results == () and not waits
+    collector.climb()                       # results not in yet
+    assert collector.results == () and port.stored == 0
+    collector.climb()                       # in: booked, closed, stored
+    assert sorted(r.title for r in collector.results) == ["Title of crew@low",
+                                                          "Title of mat@low"]
+    assert not port.open_doors and port.stored == 1
+    # Higher up: the crew report runs again; the materials study is used up.
+    port.pod = {k: replace(e, subject=subject(e.subject.subject_id.replace("low", "high"),
+                                                cap=e.subject.cap))
+                for k, e in port.pod.items()}
+    collector.climb()
+    assert port.runs[-1] == (HOME, "0") and len(port.runs) == 3
+    collector.end_climb()                   # not seen yet: counted anyway
+    assert len(collector.results) == 3 and port.stored == 2
+    assert not waits and port.active == HOME
+
+
+def test_the_materials_study_waits_for_space_once_the_ascent_pays_nothing():
+    """Subjects of the air used up: nothing starts on the way up."""
+    port = FakeSciencePort(
+        spot=ScienceSpot("Kerbin", "FlyingHigh", "Shores", 30_000.0),
+        pod={"2": ExperimentState("2", "mobileMaterialsLab", "Materials Study", True,
+                                  subject=subject("mat@high", science=28.7, cap=28.8))})
+    collector = _collector(port)
+    collector.climb()
+    collector.end_climb()
+    assert port.runs == [] and collector.results == ()
+
+
+def test_a_failure_during_the_ascent_never_reaches_the_flight():
+    port = FakeSciencePort()
+
+    def failing(vessel: str) -> list[ExperimentState]:
+        raise TypeError("Object reference not set to an instance of an object")
+
+    port.experiments = failing
+    collector = _collector(port)
+    collector.climb()
+    collector.end_climb()
+    assert collector.results == ()
+
+
 def test_without_a_storage_unit_the_crew_report_runs_once():
     """The result stays in the pod's experiment: it cannot run elsewhere."""
     port = FakeSciencePort(pod={"0": ExperimentState("0", "crewReport", "Crew Report", True,
@@ -462,12 +538,20 @@ class FakeCollector:
         self.results: tuple[ScienceResult, ...] = ()
         self.left_out: tuple[str, ...] = ()
         self.waited = False
+        # Altitude of each look during the ascent.
+        self.climbs: list[float] = []
 
     def start_flight(self, vessel: str) -> None:
         self.flights.append(vessel)
 
     def worth_stopping(self, moment: Moment) -> bool:
         return moment is Moment.AIR and not any(m is Moment.AIR for m, _ in self.moments)
+
+    def climb(self) -> None:
+        self.climbs.append(self.hop.read_flight().altitude)
+
+    def end_climb(self) -> None:
+        self.moments.append((Moment.CLIMB, getattr(self.hop, "physics_warp", 0)))
 
     def collect(self, moment: Moment) -> None:
         # The physics warp in force while the collector works.
@@ -487,7 +571,10 @@ def test_hop_gathers_science_on_the_pad_under_the_chutes_and_on_the_ground():
     fake = FakeCollector(hop)
     director._science = fake
     report = director.fly()
-    assert [m for m, _ in fake.moments] == [Moment.PAD, Moment.AIR, Moment.SURFACE]
+    assert [m for m, _ in fake.moments] == [Moment.PAD, Moment.CLIMB, Moment.AIR,
+                                            Moment.SURFACE]
+    # Looked at every few seconds on the way up, never above the air.
+    assert len(fake.climbs) > 5 and max(fake.climbs) < 70_000
     assert dict(fake.moments)[Moment.AIR] == 0
     assert hop.physics_warp == 0 and fake.waited
     assert fake.flights == ["Hopper"]
@@ -513,6 +600,8 @@ def test_orbital_flight_gathers_science_as_soon_as_it_is_in_orbit():
     spaces = [m for m, _ in fake.moments if m is Moment.SPACE]
     assert len(spaces) >= 2
     assert fake.moments[0][0] is Moment.PAD and fake.moments[-1][0] is Moment.SURFACE
+    # The ascent is settled before anything is done in space.
+    assert [m for m, _ in fake.moments][1] is Moment.CLIMB and fake.climbs
 
 
 def test_campaign_recovers_the_kerbal_left_outside():

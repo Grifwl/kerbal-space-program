@@ -4,6 +4,15 @@ The tourist flight calls the collector at the moments when the vessel is
 calm enough for it (``Moment``):
 
 * **On the launch pad**, before the ignition.
+* **During the ascent** (``climb``), the vessel's own experiments only,
+  without ever waiting: the flight is steering the rocket meanwhile. Each
+  look starts the experiments that pay where the rocket is (the materials
+  study included, which can only run once per flight: it goes at the
+  first place where it pays, and once the ascent pays no more the next
+  flights keep it for space); a later look takes their results, closes
+  their doors and stores them, which frees the crew report, the
+  thermometer and the barometer for the next layer of air. ``end_climb``
+  settles whatever is still pending when the climb is over.
 * **In space**, in orbit once the tourists' orbit is counted, and again
   after the deorbit burn when the reentry is still minutes away.
 * **Under the parachutes**, every few seconds while the canopies hold the
@@ -69,6 +78,7 @@ from ksp_control.domain.science import (
     ExperimentState,
     ScienceResult,
     ScienceSpot,
+    ScienceSubject,
     SpotMemory,
     worth_running,
 )
@@ -99,6 +109,7 @@ class Moment(Enum):
     """The calm moments of a flight when science is gathered."""
 
     PAD = "on the launch pad"
+    CLIMB = "during the ascent"
     SPACE = "in space"
     AIR = "under the parachutes"
     SURFACE = "on the ground"
@@ -116,7 +127,8 @@ class ScienceCollector:
 
     Usage notes: one collector serves a whole run. Call ``start_flight``
     at the start of every flight, then ``collect`` (or ``worth_stopping``
-    first, to know whether to stop the time warp) at the calm moments.
+    first, to know whether to stop the time warp) at the calm moments, and
+    ``climb`` every few seconds of the ascent followed by ``end_climb``.
     ``collect`` leaves the flown vessel active again. Nothing here raises
     for a step the game refuses: science is never worth losing a flight
     for, so a failure is logged and the flight goes on.
@@ -150,6 +162,9 @@ class ScienceCollector:
         self._collected: set[str] = set()
         self._results: list[ScienceResult] = []
         self._left_out: list[str] = []
+        # Experiments started during the ascent and not settled yet:
+        # key -> (subject, clock reading when started).
+        self._climbing: dict[str, tuple[ScienceSubject, float]] = {}
 
     def start_flight(self, vessel: str) -> None:
         """Forget the previous flight and get ready for a new one.
@@ -161,6 +176,7 @@ class ScienceCollector:
         self._collected = set()
         self._results = []
         self._left_out = []
+        self._climbing = {}
 
     @property
     def results(self) -> tuple[ScienceResult, ...]:
@@ -224,6 +240,49 @@ class ScienceCollector:
             self._back_home()
         if len(self._results) > gathered:
             self._store()
+
+    def climb(self) -> None:
+        """Take one look at the science during the ascent, never waiting.
+
+        Settles the experiments started earlier whose result is in (or
+        whose wait is over), then starts every experiment of the vessel
+        that pays where it is now. Nobody goes out. Like ``collect``, it
+        never raises.
+        """
+        try:
+            experiments = self._port.experiments(self._home)
+            self._settle_climb(experiments, final=False)
+            for experiment in experiments:
+                # Checked one by one: two cabins' crew reports share a
+                # subject, and only the first is worth it.
+                if not worth_running(experiment, self._collected, self._min_science):
+                    continue
+                subject = experiment.subject
+                assert subject is not None
+                self._port.run_experiment(self._home, experiment.key)
+                self._collected.add(subject.subject_id)
+                self._climbing[experiment.key] = (subject, self._clock())
+        except GameUnavailableError as error:
+            logger.warning("Science %s interrupted: %s", Moment.CLIMB.value, error)
+        except Exception:  # noqa: BLE001 - science must never end a flight
+            logger.exception("Science %s interrupted by an unexpected error", Moment.CLIMB.value)
+
+    def end_climb(self) -> None:
+        """Settle what the ascent started: results, doors and storage.
+
+        A result not seen yet is counted at its subject's remaining
+        points, as ``collect`` does. Never raises.
+        """
+        if not self._climbing:
+            return
+        try:
+            self._settle_climb(self._port.experiments(self._home), final=True)
+        except GameUnavailableError as error:
+            logger.warning("Science %s not settled: %s", Moment.CLIMB.value, error)
+        except Exception:  # noqa: BLE001 - science must never end a flight
+            logger.exception("Science %s not settled after an unexpected error",
+                             Moment.CLIMB.value)
+        self._climbing = {}
 
     def wait_for_left_out(self, timeout: float = LEFT_OUT_TIMEOUT) -> None:
         """Wait until every kerbal left outside rests on the ground or the sea.
@@ -293,6 +352,8 @@ class ScienceCollector:
             True when going out is safe (the caller already checked the
             speed and the time left, where they matter).
         """
+        if moment is Moment.CLIMB:
+            return False  # a rocket under thrust: nobody goes out
         if moment is Moment.AIR:
             return spot.situation.startswith("Flying") and spot.height >= AIR_MIN_HEIGHT
         if moment is Moment.SPACE:
@@ -302,6 +363,53 @@ class ScienceCollector:
         return True  # the launch pad
 
     # ---------------------------------------------------------------- doing
+
+    def _settle_climb(self, experiments: list[ExperimentState], final: bool) -> None:
+        """Take the results of the experiments started during the ascent.
+
+        Args:
+            experiments: The vessel's experiments, read just now.
+            final: Settle every one, seen or not (the climb is over);
+                otherwise one not seen yet waits up to ``DATA_WAIT``.
+        """
+        now = {e.key: e for e in experiments}
+        settled = False
+        for key, (subject, started) in list(self._climbing.items()):
+            experiment = now.get(key)
+            if experiment is not None and experiment.has_data:
+                self._record(subject, experiment.data_value, by_kerbal=False)
+            elif final or self._clock() - started >= DATA_WAIT:
+                self._record(subject, None, by_kerbal=False)
+            else:
+                continue
+            del self._climbing[key]
+            settled = True
+            # Doors left open face the air and the heat of the climb.
+            if self._port.close_covers(self._home, key):
+                logger.info("%s: doors closed again", subject.title)
+        if settled:
+            # Emptied, the experiments that can run again are ready for
+            # the next layer of air.
+            self._store()
+
+    def _record(self, subject: ScienceSubject, value: float | None, by_kerbal: bool) -> None:
+        """Book a result of this flight.
+
+        Args:
+            subject: What the result is filed under.
+            value: The points its result shows; ``None`` when it was not
+                seen, which counts the subject's remaining points.
+            by_kerbal: Whether a kerbal outside gathered it.
+        """
+        if value is None:
+            # The result may have gone straight into a container; the
+            # subject's remaining points are the best estimate left.
+            logger.info("Science: %s (about +%.1f; result not seen)", subject.title,
+                        subject.remaining)
+            self._results.append(ScienceResult(subject.title, subject.remaining, by_kerbal))
+        else:
+            logger.info("Science: %s (+%.1f)", subject.title, value)
+            self._results.append(ScienceResult(subject.title, value, by_kerbal))
 
     def _run(self, vessel: str, experiment: ExperimentState, by_kerbal: bool) -> bool:
         """Run one experiment and wait for its result.
@@ -331,16 +439,8 @@ class ScienceCollector:
             if now is not None and now.has_data:
                 value = now.data_value
                 break
-        if value is None:
-            # The result may have gone straight into a container; the
-            # subject's remaining points are the best estimate left.
-            logger.info("Science: %s (about +%.1f; result not seen)", subject.title,
-                        subject.remaining)
-            self._results.append(ScienceResult(subject.title, subject.remaining, by_kerbal))
-            return False
-        logger.info("Science: %s (+%.1f)", subject.title, value)
-        self._results.append(ScienceResult(subject.title, value, by_kerbal))
-        return True
+        self._record(subject, value, by_kerbal)
+        return value is not None
 
     def _store(self) -> None:
         """Have the vessel's experiment storage units collect every result."""
