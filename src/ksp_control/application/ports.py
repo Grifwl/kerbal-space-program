@@ -646,6 +646,24 @@ class TourismGamePort(ABC):
         """
 
     @abstractmethod
+    def deploy_solar_panels(self) -> int:
+        """Deploy the solar panels of the active vessel that are retracted.
+
+        Returns:
+            How many panels this call deployed (0 when all were out
+            already, or when it has none).
+        """
+
+    @abstractmethod
+    def retract_solar_panels(self) -> tuple[int, int]:
+        """Fold back the deployed solar panels of the active vessel.
+
+        Returns:
+            How many panels are folding back, and how many stay out
+            because they cannot be retracted.
+        """
+
+    @abstractmethod
     def warp_to(self, ut: float) -> None:
         """Time warp until a universal time (blocks).
 
@@ -923,6 +941,17 @@ class ConstellationGamePort(ABC):
         Returns:
             How many panels this call deployed (0 when all were out
             already, or when it has none).
+        """
+
+    @abstractmethod
+    def deploy_carrier_solar_panels(self) -> int:
+        """Deploy the active carrier's own solar panels, not its probes'.
+
+        The panels of the probes still mounted stay folded until each
+        probe has lined up (see ``deploy_solar_panels``).
+
+        Returns:
+            How many panels this call deployed.
         """
 
     @abstractmethod

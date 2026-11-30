@@ -7,6 +7,8 @@ orbit around the body. From there this use case:
    (periapsis at the constellation altitude, period ``(N + 1) / N`` times
    the final one) with at most two burns at the apsides, then trims its
    period to a fraction of a second.
+   The carrier's own solar panels are deployed first; the probes' stay
+   folded.
 2. **Release**: near the apoapsis (the furthest point from the first
    braking), pointing along the orbit normal, it sets every probe free and
    names it ``CA-<km>-<body>-<nn> <person>``, with its antennas deployed.
@@ -538,6 +540,11 @@ class ConstellationDeployer:
                 f"vessel carries none: fly the loaded carrier into orbit around "
                 f"{self._plan.body.name} and run again with it as the active vessel")
         if s.mounted:
+            # The carrier works on its own panels until it lets the probes
+            # go; theirs wait for the line-up (the player's rule).
+            deployed = self._game.deploy_carrier_solar_panels()
+            if deployed:
+                logger.info("%s: %d solar panel(s) of the carrier deployed", s.active, deployed)
             if not s.probes:
                 self._insert(s.active)
             self._release(s)

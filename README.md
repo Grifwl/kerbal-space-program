@@ -378,6 +378,13 @@ Each flight:
    The log tells how much the circularization costs and the delta-v left;
    if circularizing costs too much, try a lower `--turn-shape`.
 
+   **Solar panels**: on an orbital flight (rescues included) they are
+   deployed as soon as the vessel leaves the atmosphere, and folded back
+   before the warp to the reentry, half a minute above the air. A panel
+   that cannot fold back is reported: the reentry will likely tear it
+   off. Suborbital hops leave them folded (they would only open to close
+   again).
+
    **Check a craft first** with `--orbit-test`: every flight goes to
    orbit, but only suborbital tourists board. Tourists recovered without
    reaching their destination do not fail their contract (seen in game):
@@ -689,6 +696,9 @@ stays in the plane the carrier arrives in (no plane change).
    `CA-40-Muna-01 John Doe` (Communication Array, altitude in km, body,
    position on the ring, an invented person's name). The carrier is
    renamed `CA-40-Muna Carrier`. Keep the decouplers' ejection force low.
+   Before all this the carrier deploys its own solar panels; those on
+   the probes (on a piece a decoupler or docking port sets free with a
+   probe core on it) stay folded.
 3. **Line-up**: each probe trims its period a little below the resonant
    one (more for higher numbers, `--spacing` metres per lap), which also
    corrects the push of the decouplers: the group stretches forward, ahead

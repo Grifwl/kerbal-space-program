@@ -402,6 +402,7 @@ class SimulatedHop(TourismGamePort):
     # Retractable landing legs, and (altitude, speed) when they went down.
     legs: int = 0
     gear_lowered: list[tuple[float, float]] = field(default_factory=list)
+    panel_moves: list[tuple[str, float]] = field(default_factory=list)
     # (altitude, dynamic pressure in Pa) while climbing under power.
     climb_q: list[tuple[float, float]] = field(default_factory=list)
     # (altitude, factor) each time the physics warp was set.
@@ -508,6 +509,14 @@ class SimulatedHop(TourismGamePort):
         if self.legs:
             self.gear_lowered.append((self.altitude, abs(self.vs)))
         return self.legs
+
+    def deploy_solar_panels(self) -> int:
+        self.panel_moves.append(("out", self.altitude))
+        return 2
+
+    def retract_solar_panels(self) -> tuple[int, int]:
+        self.panel_moves.append(("in", self.altitude))
+        return 2, 0
 
     def warp_to(self, ut: float) -> None:
         self.warped = True
@@ -831,6 +840,8 @@ class FakeGame(TourismGamePort):
     def hold_retrograde(self): raise NotImplementedError
     def release_controls(self): raise NotImplementedError
     def deploy_landing_gear(self): raise NotImplementedError
+    def deploy_solar_panels(self): raise NotImplementedError
+    def retract_solar_panels(self): raise NotImplementedError
     def warp_to(self, ut): raise NotImplementedError
     def set_physics_warp(self, factor): raise NotImplementedError
     def read_propulsion(self): raise NotImplementedError
@@ -1261,6 +1272,7 @@ class SimulatedOrbit(TourismGamePort):
     staged_at: list[tuple[int, float]] = field(default_factory=list)
     max_periapsis: float = -KERBIN_RADIUS
     pitches: list[tuple[int, float]] = field(default_factory=list)  # (stage, pitch)
+    panel_moves: list[tuple[str, float]] = field(default_factory=list)
     engines: list[_Engine] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1436,6 +1448,14 @@ class SimulatedOrbit(TourismGamePort):
     def deploy_landing_gear(self) -> int:
         return 0
 
+    def deploy_solar_panels(self) -> int:
+        self.panel_moves.append(("out", self.altitude()))
+        return 3
+
+    def retract_solar_panels(self) -> tuple[int, int]:
+        self.panel_moves.append(("in", self.altitude()))
+        return 2, 1
+
     def warp_to(self, ut: float) -> None:
         self.advance(ut - self.t)
 
@@ -1496,6 +1516,22 @@ def test_orbital_flight_circularizes_waits_deorbits_and_lands():
     assert [stage for stage, _ in sim.staged_at] == [4, 3, 2, 1, 0]
     assert altitude[1] > 70_000 and altitude[0] < 20_000
     assert report.delta_v_orbit is not None and report.delta_v_orbit > 39.0
+
+
+def test_orbital_flight_deploys_its_panels_in_space_and_folds_them_before_the_air(caplog):
+    sim = SimulatedOrbit()
+    _director(sim).fly(Mission.ORBITAL)
+    (out, out_altitude), (back, back_altitude) = sim.panel_moves
+    assert (out, back) == ("out", "in")
+    assert out_altitude > 70_000 and back_altitude > 70_000
+    # The fake has one panel that cannot fold back: the player is told.
+    assert "1 solar panel(s) cannot fold back" in caplog.text
+
+
+def test_a_hop_leaves_its_panels_folded():
+    sim = SimulatedHop()
+    _director(sim, target_apoapsis=75_000).fly()
+    assert sim.panel_moves == []
 
 
 class _SpeedLog(SimulatedOrbit):

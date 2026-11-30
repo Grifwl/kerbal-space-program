@@ -104,6 +104,9 @@ HEAT_INTERVAL = 1.0
 # scene), and to let the vessel settle once it is shown.
 SWITCH_TIMEOUT = 180.0
 SETTLE_AFTER_SWITCH = 3.0
+# Real seconds after asking the solar panels to fold back before looking
+# which ones are still fully out (they cannot be retracted).
+PANEL_FOLD_CHECK = 1.0
 
 # Size of the countdown panel, and how far its centre sits below the top
 # edge of the screen, in pixels.
@@ -681,6 +684,70 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
             return lowered
 
         return int(self._call(write))
+
+    def deploy_solar_panels(self) -> int:
+        """Deploy the solar panels of the active vessel that are retracted.
+
+        A panel that refuses (broken, under a fairing) is skipped: the
+        others still deploy.
+
+        Returns:
+            How many panels this call deployed.
+        """
+        def act(conn: Any) -> int:
+            deployed = 0
+            for panel in conn.space_center.active_vessel.parts.solar_panels:
+                try:
+                    if panel.deployable and not panel.deployed:
+                        panel.deployed = True
+                        deployed += 1
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+            return deployed
+
+        return int(self._call(act))
+
+    def retract_solar_panels(self) -> tuple[int, int]:
+        """Fold back the deployed solar panels of the active vessel.
+
+        kRPC 0.8 does not tell whether a panel can fold back: every
+        deployed one is asked to, and the ones still fully extended a
+        moment later are the ones that cannot (KSP ignores the request).
+
+        Returns:
+            How many panels are folding back, and how many stay out.
+        """
+        def ask(conn: Any) -> list[Any]:
+            asked = []
+            for panel in conn.space_center.active_vessel.parts.solar_panels:
+                try:
+                    if panel.deployable and _enum_name(panel.state) == "extended":
+                        panel.deployed = False
+                        asked.append(panel)
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+                    asked.append(panel)  # refused: counted as staying out
+            return asked
+
+        asked = self._call(ask)
+        if not asked:
+            return 0, 0
+        time.sleep(PANEL_FOLD_CHECK)
+
+        def check(conn: Any) -> tuple[int, int]:
+            del conn
+            stuck = 0
+            for panel in asked:
+                try:
+                    stuck += _enum_name(panel.state) == "extended"
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+            return len(asked) - stuck, stuck
+
+        return self._call(check)
 
     def warp_to(self, ut: float) -> None:
         """Time warp until a universal time (blocks).

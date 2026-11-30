@@ -230,6 +230,8 @@ class SimGame(ConstellationGamePort):
     brake_violations: list[str] = field(default_factory=list)
     brakes: list[str] = field(default_factory=list)
     panels: list[tuple[str, int]] = field(default_factory=list)
+    # The carrier's own panels: (vessel, probes released by then).
+    carrier_panels: list[tuple[str, int]] = field(default_factory=list)
     on_time: Callable[["SimGame"], None] | None = None
     kick: float = 0.6
     plan_radius: float = 0.0
@@ -423,6 +425,16 @@ class SimGame(ConstellationGamePort):
         self.panels.append((self.active, len(self.brakes)))
         return 1
 
+    def deploy_carrier_solar_panels(self) -> int:
+        """Unfold the carrier's own panels, noting how many probes are out."""
+        v = self.vessels[self.active]
+        if v.panels_out:
+            return 0
+        v.panels_out = True
+        probes = sum(1 for n in self.vessels if parse_probe_name(n, "CA-40-Muna-"))
+        self.carrier_panels.append((self.active, probes))
+        return 2
+
     def propulsion(self) -> Propulsion:
         v = self.vessels[self.active]
         return Propulsion(v.thrust if v.engines_on else 0.0, v.isp, v.mass, v.delta_v)
@@ -574,11 +586,19 @@ def test_solar_panels_come_out_once_each_probe_has_lined_up():
     _deployer(game).run()
     ring = {n: v for n, v in game.vessels.items() if parse_probe_name(n, "CA-40-Muna-")}
     assert len(ring) == 6 and all(v.panels_out for v in ring.values())
-    # Never on the carrier, and every probe during the line-up: after its
-    # drift trim, before the carrier brakes out of the orbit.
-    assert not game.vessels["CA-40-Muna Carrier"].panels_out
+    # Every probe during the line-up: after its drift trim, before the
+    # carrier brakes out of the orbit; the probes' panels never through
+    # the carrier's call.
     assert len(game.panels) == 6
+    assert "CA-40-Muna Carrier" not in [vessel for vessel, _ in game.panels]
     assert all(brakes == 0 for _, brakes in game.panels)
+
+
+def test_the_carrier_deploys_its_own_panels_before_releasing_the_probes():
+    game = _game()
+    _deployer(game).run()
+    (carrier, probes_out), = game.carrier_panels
+    assert probes_out == 0 and game.vessels["CA-40-Muna Carrier"].panels_out
 
 
 def test_alarm_and_red_warning_while_the_player_is_elsewhere_then_a_missed_pass():

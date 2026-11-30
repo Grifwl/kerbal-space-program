@@ -378,6 +378,8 @@ class TourismFlightDirector:
         self._vessel = ""
         self._deadline = math.inf
         self._max_altitude = 0.0
+        # Solar panels deployed above the atmosphere, still to fold back.
+        self._panels_out = False
 
     def fly(self, mission: Mission = Mission.SUBORBITAL,
             orbit_visited: Callable[[], bool] | None = None,
@@ -423,6 +425,7 @@ class TourismFlightDirector:
         self._vessel = t.vessel
         self._deadline = self._clock() + self._timeout
         self._max_altitude = t.altitude
+        self._panels_out = False
         delta_v_launch = self._game.read_propulsion().delta_v
         orbit_delta_v_needed: float | None = None
         if orbital and delta_v_launch < profile.orbit_delta_v and not hop_helps:
@@ -527,6 +530,10 @@ class TourismFlightDirector:
                     reached_space = True
                     logger.info("Above %.0f m: suborbital flight reached (apoapsis %.0f m)",
                                 t.atmosphere_depth, t.apoapsis)
+                    if orbital:
+                        # A hop is back in the air within minutes: its
+                        # panels would only open to fold back at once.
+                        self._deploy_panels()
                 # A suborbital hop is done climbing as soon as it is in
                 # space; an orbital ascent burns on until the apoapsis is
                 # high enough, unless it is already falling back.
@@ -544,6 +551,7 @@ class TourismFlightDirector:
                     # Falling back without reaching space: ran out of fuel.
                     self._game.set_throttle(0.0)
                     logger.warning("Out of thrust at %.0f m without reaching space", t.altitude)
+                    self._retract_panels()
                     self._game.hold_retrograde()
                     self._end_climb_science()
                     phase = Phase.REENTRY
@@ -608,6 +616,9 @@ class TourismFlightDirector:
                     if reentry_ut is not None and reentry_ut - t.ut > SPACE_SCIENCE_TIME:
                         self._collect_science(Moment.SPACE)
                         t = self._read_own()
+                    # Folded before the warp: it ends only half a minute
+                    # above the air.
+                    self._retract_panels()
                     self._game.hold_retrograde()
                     warped = True
                     # Stop early enough for the autopilot to turn the heat
@@ -618,6 +629,7 @@ class TourismFlightDirector:
                     continue
                 if t.altitude < t.atmosphere_depth and t.vertical_speed < 0:
                     logger.info("Reentry: heat shield forward")
+                    self._retract_panels()
                     phase = Phase.REENTRY
 
             elif phase is Phase.REENTRY:
@@ -876,6 +888,36 @@ class TourismFlightDirector:
         target_low = profile.deorbit_periapsis
         self._burn("Braking", burn_at, braking, left,
                    stop=lambda r: r.periapsis <= target_low)
+
+    def _deploy_panels(self) -> None:
+        """Deploy the solar panels, out of the atmosphere on the way up.
+
+        In the air they could be torn off; above it they keep the battery
+        up through a long stay in orbit (a rescue, waiting for the
+        tourists' orbit to count). ``_retract_panels`` folds them back
+        before the reentry.
+        """
+        deployed = self._game.deploy_solar_panels()
+        if deployed:
+            self._panels_out = True
+            logger.info("%d solar panel(s) deployed", deployed)
+
+    def _retract_panels(self) -> None:
+        """Fold back the solar panels deployed above the atmosphere.
+
+        Done once, before the reentry: the hot, fast air would tear off
+        any panel still out. A panel that cannot fold back stays out and
+        is reported: it is likely lost in the reentry.
+        """
+        if not self._panels_out:
+            return
+        self._panels_out = False
+        folded, stuck = self._game.retract_solar_panels()
+        if folded:
+            logger.info("%d solar panel(s) folded back for the reentry", folded)
+        if stuck:
+            logger.warning("%d solar panel(s) cannot fold back: the reentry will likely tear "
+                           "them off", stuck)
 
     def _lower_grazing_periapsis(self, t: FlightTelemetry) -> None:
         """Bring a periapsis that only grazes the atmosphere down to deorbit.

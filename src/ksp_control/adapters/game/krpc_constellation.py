@@ -425,6 +425,26 @@ class KrpcConstellationGame(ConstellationGamePort, TurnGamePort):
         return int(self._call(
             lambda conn: self._deploy_parts(conn.space_center.active_vessel.parts.solar_panels)))
 
+    def deploy_carrier_solar_panels(self) -> int:
+        """Deploy the active carrier's own solar panels, not its probes'.
+
+        A panel on a piece a decoupler or docking port would set free with
+        a probe core on it (see ``_mount_pieces``) belongs to a probe and
+        stays folded.
+
+        Returns:
+            How many panels this call deployed.
+        """
+        def act(conn: Any) -> int:
+            vessel = conn.space_center.active_vessel
+            on_probes: set[Any] = set()
+            for _, _, _, piece in self._mount_pieces(vessel):
+                on_probes |= piece
+            own = [p for p in vessel.parts.solar_panels if p.part not in on_probes]
+            return self._deploy_parts(own)
+
+        return int(self._call(act))
+
     def propulsion(self) -> Propulsion:
         """Read what the active vessel can do with its engines.
 
@@ -752,6 +772,22 @@ class KrpcConstellationGame(ConstellationGamePort, TurnGamePort):
     def _mounts(vessel: Any) -> list[tuple[list[Any], tuple[str, Any, int]]]:
         """Find the probes a decoupler or a docking port would set free.
 
+        See ``_mount_pieces``.
+
+        Args:
+            vessel: The remote carrier.
+
+        Returns:
+            ``(probe cores on the piece, (kind, remote decoupler or port,
+            parts on the piece))`` for every mount.
+        """
+        return [(cores, (kind, remote, len(piece)))
+                for cores, kind, remote, piece in KrpcConstellationGame._mount_pieces(vessel)]
+
+    @staticmethod
+    def _mount_pieces(vessel: Any) -> list[tuple[list[Any], str, Any, set[Any]]]:
+        """Find the probes a decoupler or a docking port would set free.
+
         For every decoupler that has not fired and every docked docking
         port, the piece that would come off is the subtree on the far side
         of the joint from the root part. A piece with probe cores (command
@@ -761,8 +797,8 @@ class KrpcConstellationGame(ConstellationGamePort, TurnGamePort):
             vessel: The remote carrier.
 
         Returns:
-            ``(probe cores on the piece, (kind, remote decoupler or port,
-            parts on the piece))`` for every mount.
+            ``(probe cores on the piece, kind, remote decoupler or port,
+            the piece's parts)`` for every mount.
         """
         parts = vessel.parts
         cores = {p for p in parts.with_module("ModuleCommand") if int(p.crew_capacity) == 0}
@@ -809,5 +845,5 @@ class KrpcConstellationGame(ConstellationGamePort, TurnGamePort):
             seen.add(key)
             on_piece = [c for c in cores if c in piece]
             if on_piece:
-                result.append((on_piece, (kind, remote, len(piece))))
+                result.append((on_piece, kind, remote, piece))
         return result
