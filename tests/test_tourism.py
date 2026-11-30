@@ -22,6 +22,7 @@ from ksp_control.application.tourism_campaign import (
     TourismCampaign,
 )
 from ksp_control.application.vessel_recovery import RecoveryOutcome
+from ksp_control.domain.contract_offers import PART_TEST_TYPE, OfferedContract
 from ksp_control.domain.recovery import RecoveryDecision, RecoveryPolicy, VesselReport
 from ksp_control.domain.tourism import (
     ContractStatus,
@@ -31,7 +32,6 @@ from ksp_control.domain.tourism import (
     GameAlarm,
     Kerbal,
     Mission,
-    OfferedContract,
     Propulsion,
     Tourist,
     TourismContract,
@@ -520,6 +520,7 @@ class SimulatedHop(TourismGamePort):
 
     # Unused by a suborbital hop.
     def read_offers(self): raise NotImplementedError
+    def vessel_names(self): raise NotImplementedError
     def decline_contract(self, contract_id): raise NotImplementedError
     def read_alarms(self): raise NotImplementedError
     def read_crew(self): raise NotImplementedError
@@ -715,6 +716,8 @@ class FakeGame(TourismGamePort):
         self.other_offers: list[OfferedContract] = []
         self.replacements: list[TourismContract | OfferedContract] = []
         self.declined: list[str] = []
+        # Vessels in the game (for the offers to move one).
+        self.vessels: list[str] = []
         self.pilots = [Kerbal("Jebediah Kerman", "crew", "Pilot", True),
                        Kerbal("Valentina Kerman", "crew", "Pilot", True)]
 
@@ -742,6 +745,9 @@ class FakeGame(TourismGamePort):
 
     def read_alarms(self) -> list[GameAlarm]:
         return list(self.alarms)
+
+    def vessel_names(self) -> list[str]:
+        return list(self.vessels)
 
     def decline_contract(self, contract_id: str) -> None:
         self.declined.append(contract_id)
@@ -875,13 +881,14 @@ class FakeFlight:
 
 
 def _campaign(game: FakeGame, target: float, reached_space: bool = True,
-              flight: FakeFlight | None = None, person_name=None, **options):
+              flight: FakeFlight | None = None, person_name=None, missions=None, **options):
     """A campaign with a fake flight and recovery."""
     recovery = FakeRecovery(game, ["Passatgers v1.1", "Escombros de Passatgers v1.1", "Rover"])
     fly = flight or FakeFlight(reached_space)
     campaign = TourismCampaign(game, fly, recovery,
                                CampaignOptions("Passatgers v1.1", target, **options),
-                               sleep=lambda s: None, person_name=person_name)
+                               sleep=lambda s: None, person_name=person_name,
+                               missions=missions)
     return campaign, recovery
 
 
@@ -968,8 +975,6 @@ def _part_test(cid: str) -> OfferedContract:
 
 def test_campaign_declines_part_tests_one_at_a_time_until_the_seats_are_full():
     """Decline, look again, decline again: KSP may offer another part test."""
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
     game.other_offers = [_part_test("pt1"), _part_test("pt2"), _part_test("pt3"),
                          OfferedContract("sat", "Satellite", "FinePrint.Contracts.SatelliteContract", True)]
@@ -983,8 +988,6 @@ def test_campaign_declines_part_tests_one_at_a_time_until_the_seats_are_full():
 
 def test_campaign_stops_declining_after_the_limit():
     """KSP offering part tests over and over does not drain the reputation."""
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
     game.other_offers = [_part_test("pt0")]
     game.replacements = [_part_test(f"pt{i}") for i in range(1, 20)]
@@ -995,8 +998,6 @@ def test_campaign_stops_declining_after_the_limit():
 
 def test_campaign_stops_when_declining_brings_nobody():
     """No tourist at all and nothing left to decline: stop, do not fly empty."""
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     game = FakeGame([])
     game.other_offers = [_part_test("pt1"), _part_test("pt2")]
     result = _campaign(game, target=1_000_000, decline_types=(PART_TEST_TYPE,))[0].run()
@@ -1006,8 +1007,6 @@ def test_campaign_stops_when_declining_brings_nobody():
 
 def test_campaign_declines_nothing_when_the_seats_are_full_or_it_is_off():
     """Declining costs reputation: only when it can fill seats, only if asked."""
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     full = FakeGame([contract("four", ["A Kerman", "B Kerman", "C Kerman", "D Kerman"])])
     full.other_offers = [_part_test("pt1")]
     _campaign(full, target=1_000_000, max_flights=1, decline_types=(PART_TEST_TYPE,))[0].run()
@@ -1019,13 +1018,63 @@ def test_campaign_declines_nothing_when_the_seats_are_full_or_it_is_off():
 
 def test_campaign_flies_anyway_when_no_new_tourists_come():
     """After the wait, the flight goes with the tourists there are."""
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
     game.other_offers = [_part_test("pt1")]
     _campaign(game, target=1_000_000, max_flights=1, decline_types=(PART_TEST_TYPE,))[0].run()
     assert game.declined == ["pt1"]
     assert sorted(game.launches[0][1][1:]) == ["A Kerman", "B Kerman"]
+
+
+class _Registry:
+    """The satellite missions registry: contract key -> probe."""
+
+    def __init__(self, records: dict[str, str]) -> None:
+        self.records = records
+
+    def vessels(self) -> dict[str, str]:
+        return dict(self.records)
+
+
+def _move(cid: str, vessel: str) -> OfferedContract:
+    """An offer to move a vessel already in space."""
+    return OfferedContract(cid, f"Posiciona {vessel} en una órbita ajustada sobre Kerbin.",
+                           "FinePrint.Contracts.SatelliteContract", True, moves=vessel)
+
+
+def test_campaign_declines_moves_of_vessels_that_are_not_contract_probes():
+    """A relay, a renamed probe and a vanished one go; our probe's move and
+    a new satellite stay."""
+    game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
+    game.vessels = ["Sonda Jennifer Pena", "Sonda Old Name", "Relay Mine"]
+    game.other_offers = [_move("ours", "Sonda Jennifer Pena"), _move("relay", "Relay Mine"),
+                         _move("gone", "Sonda"), _move("lost", "Sonda Brian Watson"),
+                         OfferedContract("sat", "Posiciona el satélite...",
+                                         "FinePrint.Contracts.SatelliteContract", True),
+                         _part_test("pt1")]
+    registry = _Registry({"k1": "Sonda Jennifer Pena", "k2": "Sonda Brian Watson"})
+    _campaign(game, target=1_000_000, max_flights=1, decline_moves=True, missions=registry,
+              offer_wait=0.0)[0].run()
+    # Seats stay empty (no replacements): every unwanted move goes, and
+    # nothing else (part tests are not asked for).
+    assert game.declined == ["relay", "gone", "lost"]
+
+
+def test_campaign_declines_part_tests_and_moves_together():
+    game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
+    game.other_offers = [_part_test("pt1"), _move("relay", "Relay Mine")]
+    game.vessels = ["Relay Mine"]
+    _campaign(game, target=1_000_000, max_flights=1, decline_types=(PART_TEST_TYPE,),
+              decline_moves=True, offer_wait=0.0)[0].run()
+    # Without a registry no vessel may be moved.
+    assert game.declined == ["pt1", "relay"]
+
+
+def test_campaign_leaves_moves_alone_unless_asked():
+    game = FakeGame([contract("pair", ["A Kerman", "B Kerman"])])
+    game.other_offers = [_part_test("pt1"), _move("relay", "Relay Mine")]
+    _campaign(game, target=1_000_000, max_flights=1, decline_types=(PART_TEST_TYPE,),
+              offer_wait=0.0)[0].run()
+    assert game.declined == ["pt1"]
 
 
 def test_campaign_stops_at_the_target():
@@ -1396,6 +1445,7 @@ class SimulatedOrbit(TourismGamePort):
 
     # Unused by the director.
     def read_offers(self): raise NotImplementedError
+    def vessel_names(self): raise NotImplementedError
     def decline_contract(self, contract_id): raise NotImplementedError
     def read_alarms(self): raise NotImplementedError
     def read_crew(self): raise NotImplementedError
@@ -1716,8 +1766,6 @@ def test_stop_request_before_a_flight_accepts_and_launches_nothing():
 
 
 def test_stop_request_while_declining_offers_accepts_nothing():
-    from ksp_control.domain.tourism import PART_TEST_TYPE
-
     game = FakeGame([contract("p1", ["Samroda", "Robala"], reward=26_000)])
     game.other_offers = [_part_test("t1"), _part_test("t2")]
     campaign, _ = _campaign(game, target=1_000_000, decline_types=(PART_TEST_TYPE,))

@@ -227,8 +227,8 @@ class SatelliteContract:
             carry, the orbit, the stability), for the player.
         moves: For a contract to move a vessel already in space ("Posiciona
             Sonda Jennifer Pena en una órbita ajustada..."), that vessel's
-            name; ``None`` for a new satellite. Those are left aside for
-            now.
+            name, even when it no longer exists; ``None`` for a new
+            satellite. Never chosen as a new satellite's contract.
     """
 
     contract_id: str

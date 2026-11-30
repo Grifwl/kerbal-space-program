@@ -50,8 +50,11 @@ burns at the apsides bring them within ``TRIM_TOLERANCE`` of the target.
 
 **Moving a probe.** With no contract under way, offers to move a vessel
 already in space are looked at before any new probe is launched. Only
-probes recorded for satellite contracts qualify (any other vessel of the
-player is never offered). A probe whose fuel does not cover the move (its
+probes recorded for satellite contracts that still exist qualify: an
+offer to move any other vessel of the player (a relay, a probe renamed or
+launched by hand), or a vessel that is gone, is declined so that KSP
+offers something else in its place (``OfferCleanup``, shared with the
+tourist campaign). A probe whose fuel does not cover the move (its
 delta-v, as recorded the last time the script flew it, or measured by
 switching to it, against ``move_delta_v`` plus a margin) gets its offer
 declined; the best paid offer it can fly is accepted, and the probe is
@@ -134,6 +137,7 @@ from ksp_control.domain.satellite import (
     relative_inclination,
     unique_vessel_name,
 )
+from ksp_control.domain.contract_offers import OfferCleanup, movable_probes
 from ksp_control.domain.tourism import (
     ContractStatus,
     FlightTelemetry,
@@ -778,14 +782,19 @@ class SatelliteMission:
 
     def _judge_moves(self, contracts: list[SatelliteContract], body_radius: float,
                      act: bool) -> tuple[SatelliteContract | None, list[str]]:
-        """Pick the offer to move one of our probes, declining hopeless ones.
+        """Pick the offer to move one of our probes, declining the others.
+
+        Offers to move a vessel that is not one of our probes, or that no
+        longer exists, are declined, and so are those a probe has no fuel
+        for. Without a registry nothing is judged: no vessel is known to
+        be ours.
 
         Args:
             contracts: Every satellite contract.
             body_radius: Radius of the body, in metres.
-            act: Whether to act on it: decline the offers a probe has no
-                fuel for, and switch to a probe whose fuel is unknown to
-                measure it. Without it (a dry run) nothing changes.
+            act: Whether to act on it: decline the unwanted offers, and
+                switch to a probe whose fuel is unknown to measure it.
+                Without it (a dry run) nothing changes.
 
         Returns:
             The offer to take (or ``None``) and a line per offer saying
@@ -794,11 +803,22 @@ class SatelliteMission:
         options = self._options
         if self._missions is None:
             return None, []
-        ours = set(self._missions.vessels().values())
-        notes = [f"{c.title}: {c.moves} is not one of the contract probes, left aside"
-                 for c in contracts
-                 if c.status is ContractStatus.OFFERED and c.moves and c.moves not in ours]
-        offers = move_offers(contracts, body_radius, ours, options.body)
+        existing = set(self._game.vessel_names())
+        cleanup = OfferCleanup(movable=movable_probes(self._missions.vessels().values(),
+                                                      existing))
+        notes = []
+        for unwanted in [c for c in contracts
+                         if c.status is ContractStatus.OFFERED and cleanup.unwanted_move(c.moves)]:
+            why = ("is not one of the contract probes" if unwanted.moves in existing
+                   else "no longer exists in the game")
+            if act:
+                logger.warning("Declining \"%s\": %s %s", unwanted.title, unwanted.moves, why)
+                self._game.decline_contract(unwanted.contract_id)
+                notes.append(f"{unwanted.title}: {unwanted.moves} {why}: declined")
+            else:
+                notes.append(f"{unwanted.title}: {unwanted.moves} {why}: would be declined")
+        assert cleanup.movable is not None
+        offers = move_offers(contracts, body_radius, set(cleanup.movable), options.body)
         if not offers:
             return None, notes
         orbiting = self._game.orbiting_vessels(options.body, "")

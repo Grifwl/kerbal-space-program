@@ -43,6 +43,7 @@ from ksp_control.adapters.game.krpc_connection import (
     read_scene,
     show_notice,
 )
+from ksp_control.adapters.game.satellite_text import moved_vessel
 from ksp_control.application.ports import (
     EvaState,
     GameUnavailableError,
@@ -54,6 +55,7 @@ from ksp_control.application.ports import (
     TourismGamePort,
 )
 from ksp_control.domain.constellation import Orbit
+from ksp_control.domain.contract_offers import OfferedContract
 from ksp_control.domain.model import GameScene
 from ksp_control.domain.rescue import (
     RESCUE_CONTRACT_TYPE,
@@ -61,7 +63,7 @@ from ksp_control.domain.rescue import (
     is_low_orbit,
     kerbal_in,
 )
-from ksp_control.domain.satellite import BodyRotation, PlannedBurn
+from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, BodyRotation, PlannedBurn
 from ksp_control.domain.science import (
     ExperimentState,
     ScienceSpot,
@@ -74,7 +76,6 @@ from ksp_control.domain.tourism import (
     FlightTelemetry,
     GameAlarm,
     Kerbal,
-    OfferedContract,
     Propulsion,
     Tourist,
     TourismContract,
@@ -278,19 +279,34 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
     def read_offers(self) -> list[OfferedContract]:
         """Read every contract on offer, of any type.
 
+        A satellite contract that asks to move a vessel already in space
+        carries that vessel's name (see ``satellite_text.moved_vessel``);
+        its objectives are only read for those, and the vessels of the
+        game only once.
+
         Returns:
             The offers.
         """
         def read(conn: Any) -> list[OfferedContract]:
             result = []
+            vessels: list[str] | None = None
             for remote in conn.space_center.contract_manager.offered_contracts:
                 contract_id = str(getattr(remote, "_object_id", id(remote)))
                 self._contracts[contract_id] = remote
+                kind = str(remote.type)
+                title = str(remote.title)
+                moves = None
+                if kind == SATELLITE_CONTRACT_TYPE:
+                    if vessels is None:
+                        vessels = [str(v.name) for v in conn.space_center.vessels]
+                    objectives = [str(p.title) for p in remote.parameters]
+                    moves = moved_vessel(title, objectives, vessels)
                 result.append(OfferedContract(
                     contract_id=contract_id,
-                    title=str(remote.title),
-                    kind=str(remote.type),
+                    title=title,
+                    kind=kind,
                     can_decline=bool(remote.can_be_declined),
+                    moves=moves,
                 ))
             return result
 

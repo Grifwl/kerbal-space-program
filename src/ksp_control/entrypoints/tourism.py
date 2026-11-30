@@ -51,6 +51,7 @@ from ksp_control.adapters.game.krpc_fleet import KrpcFleet
 from ksp_control.adapters.game.krpc_tourism import KrpcTourismGame
 from ksp_control.adapters.interrupt import TwoStepInterrupt
 from ksp_control.adapters.names import person_names
+from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
 from ksp_control.adapters.persistence.json_vessel_designs import JsonVesselDesigns
 from ksp_control.application.ports import GameUnavailableError
 from ksp_control.application.tourism_flight import FlightError, TourismFlightDirector
@@ -61,14 +62,13 @@ from ksp_control.application.tourism_campaign import (
     TourismCampaign,
 )
 from ksp_control.application.vessel_recovery import VesselRecoveryService
+from ksp_control.domain.contract_offers import PART_TEST_TYPE
 from ksp_control.domain.rescue import choose_rescue
 from ksp_control.domain.tourism import (
-    PART_TEST_TYPE,
     FlightProfile,
     Mission,
     choose_pilot,
     contract_mission,
-    offers_to_decline,
 )
 
 logger = logging.getLogger("ksp_control.tourism")
@@ -113,6 +113,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="While the next flight would leave seats empty, decline offered "
                              "part test contracts one at a time so that KSP offers others, maybe "
                              "tourists (costs reputation).")
+    parser.add_argument("--decline-moves", action="store_true",
+                        help="While the next flight would leave seats empty, also decline "
+                             "offered contracts to move a vessel that is not a probe launched "
+                             "by ksp-satellite for a satellite contract, or that no longer "
+                             "exists (costs reputation).")
+    parser.add_argument("--missions", default="data/satellite-missions.json",
+                        help="Registry of the probes ksp-satellite launched for satellite "
+                             "contracts: the only vessels --decline-moves lets contracts move.")
     parser.add_argument("--offer-wait", type=float, default=60.0,
                         help="Seconds to wait for a new offer after each decline (default: 60).")
     parser.add_argument("--rescue", action="store_true",
@@ -319,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         max_mission=Mission.SUBORBITAL if args.suborbital_only else Mission.ORBITAL,
         orbit_test=args.orbit_test,
         decline_types=(PART_TEST_TYPE,) if args.decline_part_tests else (),
+        decline_moves=args.decline_moves,
         offer_wait=args.offer_wait,
         max_declines=args.max_declines,
         vessel_prefix=None if args.keep_craft_name else args.vessel_prefix,
@@ -326,7 +335,8 @@ def main(argv: list[str] | None = None) -> int:
         rescue=args.rescue,
     )
     campaign = TourismCampaign(game, director.fly, recovery, options, person_name=person_names(),
-                               designs=JsonVesselDesigns(args.designs), rescue_port=game)
+                               designs=JsonVesselDesigns(args.designs), rescue_port=game,
+                               missions=JsonSatelliteMissions(args.missions))
     try:
         if args.dry_run:
             return _dry_run(game, campaign, options)
@@ -453,11 +463,13 @@ def _dry_run(game: KrpcTourismGame, campaign: TourismCampaign, options: Campaign
     print(f"Next flight ({mission.label}{', orbit test' if options.orbit_test else ''}): "
           f"pilot {pilot or '(none available!)'}, "
           f"{plan.seats_used}/{campaign.seats} seat(s){seats_note}, {plan.reward:,.0f} funds")
-    if plan.seats_used < campaign.seats and options.decline_types:
-        unwanted = offers_to_decline(game.read_offers(), options.decline_types)
+    if plan.seats_used < campaign.seats and options.declines:
+        unwanted = campaign.offer_cleanup().to_decline(game.read_offers())
         if unwanted:
             print(f"  seats left empty: up to {len(unwanted)} unwanted offer(s) would be "
-                  "declined, one at a time, to make room for tourists")
+                  "declined, one at a time, to make room for tourists:")
+            for offer in unwanted:
+                print(f"      {offer.title}")
     for label, boardings in (("already accepted", plan.carry), ("to accept", plan.accept)):
         for boarding in boardings:
             names = ", ".join(t.kerbal or t.itinerary for t in boarding.tourists)

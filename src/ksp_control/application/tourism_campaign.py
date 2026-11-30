@@ -30,6 +30,12 @@ as usual, and the rescue waits, accepted, for the next round. Otherwise
 the craft flies without a pilot (the probe core commands it), which
 leaves the pilot's seat for the rescued kerbal; a round with a rescue
 and no tourists still flies.
+
+When a flight would leave seats empty, unwanted offers may be declined one
+at a time so that KSP offers others in their place (``OfferCleanup``):
+contracts of the types given (part tests) and, with ``decline_moves``,
+contracts to move a vessel that is not a probe ``ksp-satellite`` launched
+for a satellite contract (or that no longer exists).
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ from typing import TypeVar
 from ksp_control.application.ports import (
     GameUnavailableError,
     RescuePort,
+    SatelliteMissionsPort,
     TourismGamePort,
     VesselDesignsPort,
 )
@@ -57,6 +64,7 @@ from ksp_control.application.tourism_flight import (
 )
 from ksp_control.application.vessel_recovery import VesselRecoveryService
 from ksp_control.domain.constellation import format_duration
+from ksp_control.domain.contract_offers import OfferCleanup, OfferedContract, movable_probes
 from ksp_control.domain.ledger import owner_vessel
 from ksp_control.domain.recovery import RecoveryDecision, RecoveryPolicy
 from ksp_control.domain.rescue import (
@@ -74,12 +82,10 @@ from ksp_control.domain.tourism import (
     ContractStatus,
     GameAlarm,
     Mission,
-    OfferedContract,
     PassengerPlan,
     alarm_in_the_way,
     choose_pilot,
     hop_helps,
-    offers_to_decline,
     orbit_visited,
     plan_passengers,
     tourist_mission,
@@ -143,6 +149,9 @@ class CampaignOptions:
             the next flight would leave seats empty, so that KSP offers
             new contracts in their place (it costs reputation); empty to
             never decline.
+        decline_moves: Also decline, in the same way, offers to move a
+            vessel that is not a probe recorded in the satellite missions
+            registry or that no longer exists in the game.
         offer_wait: Seconds to wait for a new offer after each decline.
         max_declines: Most offers declined before one flight, a guard
             against KSP offering unwanted contracts over and over.
@@ -167,12 +176,22 @@ class CampaignOptions:
     max_mission: Mission = Mission.ORBITAL
     orbit_test: bool = False
     decline_types: tuple[str, ...] = ()
+    decline_moves: bool = False
     offer_wait: float = 60.0
     max_declines: int = 10
     vessel_prefix: str | None = "Cruise"
     alarm_margin: float | None = 3600.0
     target_science: float | None = None
     rescue: bool = False
+
+    @property
+    def declines(self) -> bool:
+        """Whether any offer may be declined to make room for tourists.
+
+        Returns:
+            ``True`` when some type or the unwanted moves are declined.
+        """
+        return bool(self.decline_types) or self.decline_moves
 
     @property
     def boarding_mission(self) -> Mission:
@@ -306,6 +325,7 @@ class TourismCampaign:
         person_name: Callable[[], str] | None = None,
         designs: VesselDesignsPort | None = None,
         rescue_port: RescuePort | None = None,
+        missions: SatelliteMissionsPort | None = None,
     ) -> None:
         """Create the campaign.
 
@@ -327,8 +347,13 @@ class TourismCampaign:
             rescue_port: Port for the rescue contracts and pods, needed by
                 ``options.rescue``; the flight then also takes the rescue
                 plan as a fourth argument.
+            missions: Registry of the probes launched for satellite
+                contracts, the only vessels a contract may ask to move
+                (``options.decline_moves``); ``None`` counts as an empty
+                registry.
         """
         self._game = game
+        self._missions = missions
         self._rescue_port = rescue_port
         self._person_name = person_name
         self._designs = designs
@@ -427,7 +452,7 @@ class TourismCampaign:
             # available until it is recovered.
             self._clear_launch_pad()
             plan = self._retry(self.next_plan)
-            if plan.seats_used < self._seats and options.decline_types:
+            if plan.seats_used < self._seats and options.declines:
                 plan = self._make_room_for_offers(plan)
             if self.stop_requested:
                 # Asked while offers were being declined: accept nothing.
@@ -600,6 +625,8 @@ class TourismCampaign:
         again. It stops when the seats are full, when nothing unwanted is
         left to decline (a new unwanted offer counts too), or after
         ``max_declines``. The flight then goes with whoever there is.
+        What is unwanted is judged again before each decline
+        (``offer_cleanup``).
 
         Args:
             plan: The plan with seats left empty.
@@ -612,7 +639,7 @@ class TourismCampaign:
         declined = 0
         while plan.seats_used < self._seats and not self.stop_requested:
             offers = self._retry(self._game.read_offers)
-            unwanted = offers_to_decline(offers, options.decline_types)
+            unwanted = self._retry(self.offer_cleanup).to_decline(offers)
             if not unwanted:
                 break
             if declined >= options.max_declines:
@@ -633,6 +660,23 @@ class TourismCampaign:
             logger.info("After declining %d offer(s): %d of %d seat(s) filled (%d before)",
                         declined, plan.seats_used, self._seats, before)
         return plan
+
+    def offer_cleanup(self) -> OfferCleanup:
+        """What makes an offer unwanted right now.
+
+        The movable probes are read afresh (the registry and the vessels
+        of the game change between flights).
+
+        Returns:
+            The cleanup for the options; it judges no move unless
+            ``decline_moves`` is on.
+        """
+        options = self._options
+        movable = None
+        if options.decline_moves:
+            recorded = self._missions.vessels().values() if self._missions is not None else ()
+            movable = movable_probes(recorded, self._game.vessel_names())
+        return OfferCleanup(options.decline_types, movable)
 
     def _wait_for_new_offer(self, known: set[str]) -> list[OfferedContract]:
         """Wait until the game offers a contract that was not there before.

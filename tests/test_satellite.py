@@ -300,7 +300,7 @@ class FakeGame(SatelliteGamePort):
         return ContractStatus.ACTIVE if contract_id in self.accepted else ContractStatus.OFFERED
 
     def read_alarms(self) -> list[GameAlarm]: return list(self.alarms)
-    def vessel_names(self) -> list[str]: return ["Sonda John Doe"]
+    def vessel_names(self) -> list[str]: return ["Sonda John Doe", *self.probes]
     def ut(self) -> float: return self.now
 
     def body_rotation(self, body: str) -> BodyRotation:
@@ -960,13 +960,24 @@ def test_an_offered_contract_never_resumes_a_probe():
     assert game.launched == ["Sonda Jane Roe"]
 
 
-def test_contracts_to_move_a_vessel_already_in_space_are_left_aside():
-    from ksp_control.adapters.game.krpc_satellite import _name_in
+def test_contracts_to_move_a_vessel_are_never_taken_for_a_new_satellite():
+    from ksp_control.adapters.game.satellite_text import moved_vessel
 
     names = ["Sonda", "Sonda Jennifer Pena", "Cruise Shannon Hill"]
-    assert _name_in("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
-                    names) == "Sonda Jennifer Pena"
-    assert _name_in("Posiciona el satélite en una órbita específica sobre Kerbin.", names) is None
+    # Without the "take command" objective: the vessels of the game.
+    assert moved_vessel("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
+                        [], names) == "Sonda Jennifer Pena"
+    assert moved_vessel("Posiciona el satélite en una órbita específica sobre Kerbin.",
+                        ["Construye sonda no tripulada que tenga antena"], names) is None
+    # The objective names the vessel even once it is renamed or gone (seen
+    # in game: "Sonda" renamed "Sonda Nicole Byrd"), and wins over a
+    # shorter name in the title.
+    assert moved_vessel("Posiciona Sonda en una órbita ajustada sobre Kerbin.",
+                        ["Estate al mando de Sonda", "Asegúrate de que sonda tenga antena"],
+                        ["Sonda Nicole Byrd"]) == "Sonda"
+    named = moved_vessel("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
+                         ["Estate al mando de Sonda Jennifer Pena"], names)
+    assert named == "Sonda Jennifer Pena"
     moving = replace(contract("move", ContractStatus.OFFERED, 900_000),
                      moves="Sonda Jennifer Pena")
     plain = contract("new", ContractStatus.OFFERED, 100_000)
@@ -1087,10 +1098,26 @@ def test_a_probe_without_the_fuel_gets_its_move_declined():
     assert game.accepted == ["new"] and game.launched == ["Sonda Jane Roe"]
 
 
-def test_vessels_that_are_not_contract_probes_are_never_moved():
+def test_vessels_that_are_not_contract_probes_get_their_moves_declined():
     game = _move_game(_move_offer("Relay Mine"))
     registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 3_000.0})
     mission(game, wait=False, missions=registry)[0].run()
+    assert game.declined == ["move"] and game.accepted == ["new"]
+
+
+def test_moves_of_vanished_vessels_are_declined():
+    """Renamed by hand ("Sonda") or gone though recorded ("Sonda Brian Watson")."""
+    game = _move_game(_move_offer("Sonda", cid="renamed"),
+                      _move_offer("Sonda Brian Watson", cid="gone"))
+    registry = MemoryMissions({KEY: "Sonda Jennifer Pena", "other": "Sonda Brian Watson"},
+                              {"Sonda Jennifer Pena": 3_000.0})
+    mission(game, wait=False, missions=registry)[0].run()
+    assert game.declined == ["renamed", "gone"] and game.accepted == ["new"]
+
+
+def test_without_a_registry_no_move_is_declined():
+    game = _move_game(_move_offer("Relay Mine"))
+    mission(game, wait=False)[0].run()
     assert game.declined == [] and game.accepted == ["new"]
 
 
@@ -1117,5 +1144,34 @@ def test_the_dry_run_judges_the_moves_without_acting():
     registry = MemoryMissions({KEY: "Sonda Jennifer Pena"}, {"Sonda Jennifer Pena": 100.0})
     preview = mission(game, missions=registry)[0].preview()
     assert any("declined" in line for line in preview.moves)
-    assert any("Relay Mine is not one of the contract probes" in line for line in preview.moves)
+    assert any("Relay Mine is not one of the contract probes: would be declined" in line
+               for line in preview.moves)
     assert game.declined == [] and game.accepted == [] and game.switches == []
+
+
+# --------------------------------------------------------- offer cleanup
+
+
+def test_offer_cleanup_judges_types_and_moves():
+    from ksp_control.domain.contract_offers import (
+        PART_TEST_TYPE,
+        OfferCleanup,
+        OfferedContract,
+        movable_probes,
+    )
+
+    movable = movable_probes(["Sonda A", "Sonda Gone"], ["Sonda A", "Relay"])
+    assert movable == {"Sonda A"}
+    sat = "FinePrint.Contracts.SatelliteContract"
+    offers = [OfferedContract("pt", "Probar X", PART_TEST_TYPE, True),
+              OfferedContract("fixed", "Probar Y", PART_TEST_TYPE, False),
+              OfferedContract("ours", "Posiciona Sonda A", sat, True, moves="Sonda A"),
+              OfferedContract("relay", "Posiciona Relay", sat, True, moves="Relay"),
+              OfferedContract("gone", "Posiciona Sonda Gone", sat, True, moves="Sonda Gone"),
+              OfferedContract("new", "Posiciona el satélite", sat, True)]
+    both = OfferCleanup((PART_TEST_TYPE,), movable)
+    assert [o.contract_id for o in both.to_decline(offers)] == ["pt", "relay", "gone"]
+    assert [o.contract_id for o in OfferCleanup(movable=movable).to_decline(offers)] == [
+        "relay", "gone"]
+    assert OfferCleanup((PART_TEST_TYPE,)).to_decline(offers)[0].contract_id == "pt"
+    assert not OfferCleanup().active and OfferCleanup().to_decline(offers) == []

@@ -268,6 +268,12 @@ Each flight:
    (default 10). It then flies if at least one tourist boards, and stops
    otherwise. Declining costs reputation, which the extra tourists more
    than pay back; nothing is declined while the seats can be filled.
+   With `--decline-moves`, offers to move a vessel already in space are
+   declined in the same way when that vessel is not a probe in the
+   `ksp-satellite` registry (`--missions`, default
+   `data/satellite-missions.json`) or no longer exists in the game (it
+   was renamed, recovered or destroyed); the two options can go together.
+   `--dry-run` lists the offers that would be declined.
 
    **Seats**: on the launch pad the campaign reads how many kerbals the
    craft holds and plans the next flights with that number, minus the
@@ -786,9 +792,15 @@ the contract's (a few m/s). `--dry-run` says when it would resume.
 **Moving a probe.** With no contract under way, offers to move a vessel
 already in space ("Posiciona Sonda Jennifer Pena en una órbita
 ajustada...") are looked at before launching a new probe. Only probes in
-the `--missions` registry (launched or moved for satellite contracts) may
-be moved: any other vessel, such as a relay or a satellite you placed
-for your own needs, is never offered. The registry also keeps the delta-v
+the `--missions` registry (launched or moved for satellite contracts) that
+still exist may be moved. An offer to move any other vessel, such as a
+relay, a satellite you placed for your own needs or a probe renamed by
+hand, or a vessel that no longer exists, is declined, so that KSP offers
+something else in its place (`ksp-tourism --decline-moves` applies the
+same rule). The vessel is read from the contract's "Estate al mando de
+..." objective, which keeps the name it had when the contract was
+generated: such a contract is never mistaken for a new-satellite one
+once its vessel is renamed or gone. The registry also keeps the delta-v
 each probe had left the last time the script flew it (a probe from
 before the registry is switched to once to measure it). An offer whose
 probe lacks the fuel (the plane change and the apsis burns of the move,

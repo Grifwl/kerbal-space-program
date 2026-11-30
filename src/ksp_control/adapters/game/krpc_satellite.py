@@ -44,9 +44,8 @@ from ksp_control.adapters.game.krpc_tourism import (
     _to_orbit,
     _total_funds,
 )
-from ksp_control.adapters.game.satellite_text import parse_orbit_text
+from ksp_control.adapters.game.satellite_text import moved_vessel, parse_orbit_text
 from ksp_control.application.ports import SatelliteGamePort
-from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, SatelliteContract
 from ksp_control.domain.tourism import ContractStatus
@@ -116,7 +115,7 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
                     body=body,
                     target=target,
                     objectives=objectives,
-                    moves=_name_in(str(remote.title), vessels),
+                    moves=moved_vessel(str(remote.title), list(objectives), vessels),
                 ))
             return result
 
@@ -314,24 +313,6 @@ def _notes(parameter: Any) -> str | None:
         if is_connection_problem(error):
             raise
         return None
-
-
-def _name_in(title: str, names: list[str]) -> str | None:
-    """Find the vessel a contract title names ("Posiciona Sonda X en...").
-
-    A new satellite's title says "el satélite"; a contract to move a vessel
-    already in space names it. Whole words only, the longest name first.
-
-    Args:
-        title: The contract title.
-        names: Names of the vessels of the game.
-
-    Returns:
-        The vessel's name, or ``None``.
-    """
-    found = [name for name in names if len(name) >= 3
-             and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", title)]
-    return max(found, key=len) if found else None
 
 
 def _body_in(title: str, bodies: list[str]) -> str | None:

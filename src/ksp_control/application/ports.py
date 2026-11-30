@@ -15,6 +15,7 @@ from datetime import datetime
 from enum import Enum
 
 from ksp_control.domain.constellation import Body, Orbit
+from ksp_control.domain.contract_offers import OfferedContract
 from ksp_control.domain.model import GameScene, GameSnapshot, LedgerEvent, ResourceSample
 from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
@@ -27,7 +28,6 @@ from ksp_control.domain.tourism import (
     FlightTelemetry,
     GameAlarm,
     Kerbal,
-    OfferedContract,
     Propulsion,
     TourismContract,
 )
@@ -433,7 +433,8 @@ class TourismGamePort(ABC):
         """Read every contract on offer, of any type.
 
         Returns:
-            The offers.
+            The offers; a contract to move a vessel already in space
+            names that vessel (``OfferedContract.moves``).
 
         Raises:
             GameUnavailableError: When the game cannot be read.
@@ -445,6 +446,14 @@ class TourismGamePort(ABC):
 
         Returns:
             Every alarm, with the game seconds until it goes off.
+        """
+
+    @abstractmethod
+    def vessel_names(self) -> list[str]:
+        """List every vessel of the game.
+
+        Returns:
+            Their names.
         """
 
     @abstractmethod
