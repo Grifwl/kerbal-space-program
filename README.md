@@ -843,12 +843,17 @@ it again from the real orbit):
   takes nothing from you: it warns on screen and in the log every 30 s
   until you switch to the probe or go to the space center.
 
-Before every wait, and once the last burn is done, the probe is turned so
-the sun shines on its sides: time warp freezes its attitude, and a probe
-left pointing at its last burn with the sun on its roof drains its battery
-(it happened over a 13 h wait). The log then shows what the solar panels
-make and the battery; panels that make nothing (in the planet's shadow,
-say) get a warning on screen too, to check before a long warp.
+Before every wait, and once the last burn is done, the script checks that
+the sun reaches the solar panels: time warp freezes the attitude, and a
+probe with fixed side panels left pointing at its last burn, with the sun
+on its roof, drained its battery over a 13 h wait. It reads the light the
+game says each panel gets (tracking panels get 15 s to swing to the sun);
+only when the probe is in sunlight and its best-lit panel gets less than
+half the light is the probe turned, the least it takes, to put the sun on
+its sides. With tracking panels it is hardly ever needed. The log then
+shows what the panels make and the battery; in the planet's shadow it only
+says so, and panels that make nothing in the sunlight get a warning on
+screen too, to check before a long warp.
 
 `--no-wait` stops instead once the nodes and alarms are set, for you to
 execute them (by hand or with MechJeb's "execute next node"). With an

@@ -47,7 +47,12 @@ from collections.abc import Callable
 from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.application.countdown import LaunchCancelled as CountdownCancelled
 from ksp_control.application.countdown import count_down, wait_off_the_pad
-from ksp_control.domain.satellite import PlannedBurn, SolarState, sideways_to_sun
+from ksp_control.domain.satellite import (
+    PlannedBurn,
+    SolarState,
+    needs_sun_turn,
+    sideways_to_sun,
+)
 from ksp_control.domain.tourism import (
     FlightProfile,
     FlightTelemetry,
@@ -74,6 +79,9 @@ PERIAPSIS_MARGIN = 1_000.0
 # Real seconds the solar panels are given to report their output after a
 # turn towards the sun.
 SUN_SETTLE = 1.0
+# Real seconds tracking solar panels are given to swing to the sun before
+# the probe itself is turned.
+TRACKING_SETTLE = 15.0
 class SatelliteFlightError(RuntimeError):
     """The flight cannot go on (vessel lost, no control, out of fuel...)."""
 
@@ -412,15 +420,18 @@ class SatelliteFlightDirector:
         self._game.remove_nodes()
 
     def face_the_sun(self) -> SolarState | None:
-        """Turn the probe so the sun shines on its sides, before a long wait.
+        """Make sure the sun reaches the solar panels, before a long wait.
 
         Time warp freezes the vessel's attitude, so a probe left pointing
-        at its last burn keeps the sun wherever it was: on its roof, Sonda
-        Jennifer Pena drained its battery in a 13 h wait (2026-11-30). When
-        the sun stands too far from square to the long axis (see
-        ``sideways_to_sun``), the autopilot turns the probe the least it
-        takes, with the RCS off (its thrusters would push the orbit), and
-        then lets go.
+        at its last burn keeps the sun wherever it was: on its roof, the
+        fixed side panels of Sonda Jennifer Pena drained its battery in a
+        13 h wait (2026-11-30). The light each panel gets is read first,
+        and tracking panels are given ``TRACKING_SETTLE`` seconds to swing
+        to the sun. Only when the probe is in sunlight and its best-lit
+        panel still stays dim (``needs_sun_turn``) does the autopilot turn
+        it the least it takes to put the sun on its sides
+        (``sideways_to_sun``), with the RCS off (its thrusters would push
+        the orbit), and then let go.
 
         Returns:
             The panels' state after the turn (to tell the player how much
@@ -432,16 +443,23 @@ class SatelliteFlightDirector:
         state = self._game.read_solar()
         if state is None:
             return None
+        end = self._clock() + TRACKING_SETTLE
+        while needs_sun_turn(state) and self._clock() < end:
+            self._sleep(1.0)
+            state = self._game.read_solar() or state
+        if not needs_sun_turn(state):
+            return state
         direction = sideways_to_sun(state.roof, state.sun)
         if direction is None:
-            return state
+            return state  # the sun is on the sides already: turning would not help
         self._deadline = self._clock() + self._timeout
         if not self._vessel:
             self._vessel = self._read().vessel  # a resumed probe, no burn yet
         angle = math.degrees(math.acos(max(-1.0, min(1.0, sum(
             a * b for a, b in zip(state.roof, state.sun))))))
-        logger.info("The sun stands %.0f° from the roof of the probe: turning it sideways to the "
-                    "sun for the solar panels", angle)
+        logger.info("The best-lit solar panel gets %.0f%% of the light, with the sun %.0f° from "
+                    "the roof of the probe: turning it sideways to the sun",
+                    state.exposure * 100, angle)
         self._game.set_rcs(False)
         self._game.point_along(direction)
         self._wait_aligned(then="leaving it there")

@@ -75,10 +75,13 @@ TRIM_TOLERANCE = 0.01
 # A trim pair whose first burn is below this (in m/s) and whose second is
 # not starts with the big one instead (see ``plan_trim``).
 LEADING_TRIM = 5.0
-# The probe is turned before a long wait when the sun stands more than
-# this far from square to its long axis, in degrees (see
-# ``sideways_to_sun``): within it, a side panel facing the sun still gets
-# cos 30° = 87% of the light it would square on.
+# A probe in sunlight whose best-lit solar panel gets less than this
+# fraction of full light is turned before a long wait (see
+# ``needs_sun_turn``).
+MIN_SUN_EXPOSURE = 0.5
+# When it is, the sun is brought within this many degrees of square to its
+# long axis (see ``sideways_to_sun``): a side panel facing the sun then
+# still gets cos 30° = 87% of the light it would square on.
 SUN_SIDE_DEGREES = 30.0
 # A probe of ours within this angle of the target plane is taken for the
 # contract's probe, in degrees.
@@ -1074,6 +1077,9 @@ class SolarState:
         power: Electric charge the panels make now, in units per second.
         charge: Electric charge stored, in units.
         capacity: Most electric charge the batteries hold, in units.
+        exposure: Light on the best-lit panel, from 0 (none) to 1 (square
+            on, full light), as the game rates it.
+        in_shadow: Whether the planet hides the sun from the vessel.
     """
 
     panels: int
@@ -1082,6 +1088,8 @@ class SolarState:
     power: float
     charge: float
     capacity: float
+    exposure: float = 1.0
+    in_shadow: bool = False
 
     def describe(self) -> str:
         """Render the power for the log.
@@ -1093,17 +1101,53 @@ class SolarState:
                 f"{self.charge:,.0f}/{self.capacity:,.0f} EC")
 
 
+def in_planet_shadow(position: Vector, sun: Vector, radius: float) -> bool:
+    """Whether a planet hides the sun from a point near it.
+
+    The shadow is taken as a cylinder of the planet's radius behind it
+    (the sun is far enough for that).
+
+    Args:
+        position: The point, from the planet's centre, in metres.
+        sun: Unit vector from the planet towards the sun.
+        radius: The planet's radius, in metres.
+
+    Returns:
+        True inside the shadow.
+    """
+    sun = _unit(sun)
+    along = _dot(position, sun)
+    return along < 0 and _norm(_sub(position, _scale(sun, along))) < radius
+
+
+def needs_sun_turn(state: SolarState, min_exposure: float = MIN_SUN_EXPOSURE) -> bool:
+    """Whether the probe's attitude keeps the light off its solar panels.
+
+    Judged from the light the game says each panel gets, not from the
+    geometry: tracking panels turn to the sun on their own from almost any
+    attitude, so only a probe whose best-lit panel stays dim needs
+    turning. In the planet's shadow no attitude helps.
+
+    Args:
+        state: The panels now.
+        min_exposure: Light the best-lit panel should get, 0 to 1.
+
+    Returns:
+        True when the probe is in sunlight and no panel gets enough.
+    """
+    return not state.in_shadow and state.exposure < min_exposure
+
+
 def sideways_to_sun(roof: Vector, sun: Vector,
                     max_off: float = SUN_SIDE_DEGREES) -> Vector | None:
     """Where to point the vessel's roof so the sun shines on its sides.
 
-    The probes carry their panels on their sides (fixed ones all round, or
-    tracking ones that turn about the long axis): they make the most with
-    the sun square to the long axis, and nothing with the sun on the roof
-    or the bottom. Learnt with Sonda Jennifer Pena (2026-11-30): left
-    pointing at its last burn, with the sun over its roof, it ran flat in
-    a 13 h wait. The new direction is the smallest turn that puts the sun
-    square to the axis.
+    Fixed panels sit on the probes' sides: they make the most with the sun
+    square to the long axis, and nothing with the sun on the roof or the
+    bottom. Learnt with Sonda Jennifer Pena (2026-11-30): left pointing at
+    its last burn, with the sun over its roof, it ran flat in a 13 h wait.
+    The new direction is the smallest turn that puts the sun square to the
+    axis. Tracking panels seldom need it (see ``needs_sun_turn``).
 
     Args:
         roof: Unit vector along the long axis, out of the top.

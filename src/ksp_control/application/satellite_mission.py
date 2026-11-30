@@ -623,10 +623,10 @@ class SatelliteMission:
         """Turn the probe sideways to the sun and report what its panels make.
 
         Only while the probe is the active vessel (commands act on it);
-        see ``SatelliteFlightDirector.face_the_sun``. A probe whose panels
-        make nothing even so (in the planet's shadow, broken or retracted
-        panels) gets a warning, with its battery, so the player can check
-        it before a long warp.
+        see ``SatelliteFlightDirector.face_the_sun``. A probe in sunlight
+        whose panels make nothing even so (broken or retracted panels)
+        gets a warning, with its battery, so the player can check it
+        before a long warp; in the planet's shadow the log only says so.
         """
         if self._game.active_vessel() != self._vessel:
             return
@@ -636,8 +636,13 @@ class SatelliteMission:
         if state.power > 0.0:
             logger.info("%s: %s", self._vessel, state.describe())
             return
-        message = (f"{self._vessel}: its solar panels make nothing (in the shadow of the planet, "
-                   f"or not facing the sun); battery {state.charge:,.0f}/{state.capacity:,.0f} "
+        if state.in_shadow:
+            logger.info("%s is in the shadow of the planet: no solar power until it comes out; "
+                        "battery %s/%s EC", self._vessel, f"{state.charge:,.0f}",
+                        f"{state.capacity:,.0f}")
+            return
+        message = (f"{self._vessel}: its solar panels make nothing in the sunlight (retracted, "
+                   f"broken or facing away); battery {state.charge:,.0f}/{state.capacity:,.0f} "
                    "EC: check it before warping for long")
         logger.warning(message)
         self._game.show(Notice(message, NoticeLevel.WARNING, NoticePlacement.BANNER, 10.0))

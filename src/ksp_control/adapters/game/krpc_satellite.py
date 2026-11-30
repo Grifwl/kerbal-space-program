@@ -47,7 +47,12 @@ from ksp_control.adapters.game.krpc_tourism import (
 from ksp_control.adapters.game.satellite_text import moved_vessel, parse_orbit_text
 from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.domain.constellation import Orbit
-from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, SatelliteContract, SolarState
+from ksp_control.domain.satellite import (
+    SATELLITE_CONTRACT_TYPE,
+    SatelliteContract,
+    SolarState,
+    in_planet_shadow,
+)
 from ksp_control.domain.tourism import ContractStatus
 
 logger = logging.getLogger(__name__)
@@ -221,13 +226,16 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
             panels = list(vessel.parts.solar_panels)
             if not panels:
                 return None
-            frame = vessel.orbit.body.non_rotating_reference_frame
+            body = vessel.orbit.body
+            frame = body.non_rotating_reference_frame
             here = vessel.position(frame)
             there = space_center.bodies["Sun"].position(frame)
             power = 0.0
+            exposure = 0.0
             for panel in panels:
                 try:
                     power += float(panel.energy_flow)
+                    exposure = max(exposure, float(panel.sun_exposure))
                 except RECOVERABLE_ERRORS as error:
                     # A broken panel makes nothing; the others still count.
                     if is_connection_problem(error):
@@ -235,6 +243,10 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
             resources = vessel.resources
             sun = tuple(float(b - a) for a, b in zip(here, there))
             distance = math.sqrt(sum(c * c for c in sun))
+            # The frame is centred on the body: the sun's position is also
+            # its direction from the body, for the shadow.
+            shadow = in_planet_shadow(tuple(float(c) for c in here),
+                                      tuple(float(c) for c in there), float(body.equatorial_radius))
             return SolarState(
                 panels=len(panels),
                 roof=tuple(float(c) for c in vessel.direction(frame)),
@@ -242,6 +254,8 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
                 power=power,
                 charge=float(resources.amount("ElectricCharge")),
                 capacity=float(resources.max("ElectricCharge")),
+                exposure=exposure,
+                in_shadow=shadow,
             )
 
         return self._call(read)

@@ -22,6 +22,7 @@ from ksp_control.domain.model import GameScene
 from ksp_control.domain.satellite import (
     PLANE_CHANGE,
     SolarState,
+    in_planet_shadow,
     sideways_to_sun,
     RAILS_WARP_RATES,
     RAISE_APOAPSIS,
@@ -874,6 +875,8 @@ class BurnSim(SatelliteGamePort):
         self.roof = (0.0, 1.0, 0.0)
         self.aims: list[tuple[float, float, float]] = []
         self.released = 0
+        self.tracking = False   # tracking panels: full light from any attitude
+        self.shadow = False
 
     def advance(self, dt: float) -> None:
         if self.node is not None and self.throttle > 0:
@@ -914,8 +917,10 @@ class BurnSim(SatelliteGamePort):
 
     def read_solar(self) -> SolarState:
         # Four panels round the long axis; the sun along +y.
-        sideways = math.sqrt(max(0.0, 1.0 - self.roof[1] ** 2))
-        return SolarState(4, self.roof, (0.0, 1.0, 0.0), 2.0 * sideways, 50.0, 200.0)
+        sideways = 1.0 if self.tracking else math.sqrt(max(0.0, 1.0 - self.roof[1] ** 2))
+        light = 0.0 if self.shadow else sideways
+        return SolarState(4, self.roof, (0.0, 1.0, 0.0), 2.0 * light, 50.0, 200.0,
+                          exposure=light, in_shadow=self.shadow)
 
     def point_along(self, direction) -> None:
         self.aims.append(direction)
@@ -986,6 +991,37 @@ def test_the_sun_on_the_roof_turns_the_probe_sideways():
     assert state.power == pytest.approx(2.0)
     # Already sideways: left alone.
     assert director.face_the_sun().power == pytest.approx(2.0) and len(sim.aims) == 1
+
+
+def _sun_director(sim):
+    clock = {"t": 0.0}
+
+    def sleep(seconds: float) -> None:
+        clock["t"] += seconds
+        sim.advance(seconds)
+
+    return SatelliteFlightDirector(sim, FlightProfile(), sleep=sleep, clock=lambda: clock["t"])
+
+
+def test_tracking_panels_in_the_light_leave_the_probe_alone():
+    sim = BurnSim()
+    sim.tracking = True      # the sun on the roof, yet the panels turn to it
+    assert _sun_director(sim).face_the_sun().power == pytest.approx(2.0)
+    assert sim.aims == [] and sim.released == 0
+
+
+def test_in_the_shadow_the_probe_is_not_turned():
+    sim = BurnSim()
+    sim.shadow = True
+    state = _sun_director(sim).face_the_sun()
+    assert state.in_shadow and sim.aims == []
+
+
+def test_the_planet_shadow_is_behind_it():
+    sun = (1.0, 0.0, 0.0)
+    assert in_planet_shadow((-700_000.0, 100_000.0, 0.0), sun, 600_000.0)
+    assert not in_planet_shadow((-700_000.0, 650_000.0, 0.0), sun, 600_000.0)
+    assert not in_planet_shadow((700_000.0, 0.0, 0.0), sun, 600_000.0)
 
 
 def test_sideways_to_sun_takes_the_smallest_turn():
