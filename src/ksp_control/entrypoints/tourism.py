@@ -129,6 +129,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "pending), flying without a pilot; the flight then waits for a "
                              "launch window into the pod's plane, with a countdown. A game "
                              "alarm within the rescue flight's time postpones the rescue.")
+    parser.add_argument("--keep-rescue-pods", action="store_true",
+                        help="Leave the empty pod of a completed rescue in orbit (by default "
+                             "it is discarded, as the tracking station's terminate does).")
     parser.add_argument("--vessel-prefix", default="Cruise",
                         help="Each launched vessel is named this plus an invented person's name, "
                              "e.g. \"Cruise John Doe\" (default: Cruise).")
@@ -333,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         vessel_prefix=None if args.keep_craft_name else args.vessel_prefix,
         alarm_margin=args.alarm_margin * 60.0 if args.alarm_margin > 0 else None,
         rescue=args.rescue,
+        discard_rescue_pods=not args.keep_rescue_pods,
     )
     campaign = TourismCampaign(game, director.fly, recovery, options, person_name=person_names(),
                                designs=JsonVesselDesigns(args.designs), rescue_port=game,

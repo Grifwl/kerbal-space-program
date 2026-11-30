@@ -7,7 +7,13 @@ from dataclasses import replace
 
 import pytest
 
-from ksp_control.application.ports import EvaState, GameUnavailableError, Notice, RelativeState
+from ksp_control.application.ports import (
+    DiscardOutcome,
+    EvaState,
+    GameUnavailableError,
+    Notice,
+    RelativeState,
+)
 from ksp_control.application.rescue_operation import (
     EVA_CLEARANCE,
     RescueOperation,
@@ -423,6 +429,9 @@ class RescueGame(FakeGame):
         self.rescues = {r.contract_id: r for r in rescues}
         self.pods: dict[str, str] = {}
         self.picked_up: list[str] = []
+        self.discarded: list[str] = []
+        # What the game answers when asked to discard a pod, if not done.
+        self.refuse_discard: DiscardOutcome | None = None
 
     # Contracts of both kinds share accept and status.
     def accept_contract(self, contract_id: str) -> None:
@@ -451,6 +460,12 @@ class RescueGame(FakeGame):
 
     def rescue_vessel(self, kerbal: str) -> str | None:
         return self.pods.get(kerbal)
+
+    def discard_abandoned_vessel(self, vessel: str) -> DiscardOutcome:
+        if self.refuse_discard is not None:
+            return self.refuse_discard
+        self.discarded.append(vessel)
+        return DiscardOutcome.DISCARDED
 
     def vessel_orbit(self, vessel: str) -> Orbit:
         return circular(112_000.0)
@@ -511,6 +526,47 @@ def test_a_rescue_flight_goes_without_pilot_and_completes_the_rescue():
     assert flight.contract_rewards >= 70_000.0
     assert game.rescues["r2"].status is ContractStatus.COMPLETED
     assert game.rescues["r1"].status is ContractStatus.OFFERED   # one at a time
+
+
+def test_the_empty_pod_of_a_completed_rescue_is_discarded():
+    game = RescueGame([], [rescue("r1")])
+    campaign, fly = _rescue_campaign(game)
+    campaign.run()
+    assert game.rescues["r1"].status is ContractStatus.COMPLETED
+    assert game.discarded == ["Samlin's Pod"]
+
+
+def test_the_pod_is_kept_when_the_player_asks_for_it():
+    game = RescueGame([], [rescue("r1")])
+    campaign, fly = _rescue_campaign(game, discard_rescue_pods=False)
+    campaign.run()
+    assert game.discarded == []
+
+
+def test_the_pod_stays_while_the_rescue_is_not_completed():
+    game = RescueGame([], [rescue("r1")])
+
+    class GivenUp(RescueFlight):
+        """Flies the rescue but never picks the kerbal up."""
+
+        def __call__(self, mission, orbit_visited, hop_helps=True, rescue=None):
+            self.rescues.append(rescue)
+            return FlightReport("Passatgers v1.1", True, 112_000.0, "splashed",
+                                reached_orbit=True, rescued=False)
+
+    campaign, fly = _rescue_campaign(game, GivenUp(game))
+    campaign.run()
+    assert game.rescues["r1"].status is ContractStatus.ACTIVE
+    assert game.discarded == []
+
+
+def test_a_pod_the_game_will_not_discard_is_only_reported(caplog):
+    game = RescueGame([], [rescue("r1")])
+    game.refuse_discard = DiscardOutcome.AMBIGUOUS
+    campaign, fly = _rescue_campaign(game)
+    result = campaign.run()
+    assert result.flights[0].rescued == "Samlin Kerman"
+    assert "several vessels share that name" in caplog.text
 
 
 def test_an_equatorial_pod_gets_a_launch_timed_for_the_intercept():

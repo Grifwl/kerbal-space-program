@@ -522,8 +522,12 @@ the craft. The flight:
 
 A rendezvous that cannot be flown (not enough delta-v, no intercept, a
 miss wider than 20 km, an approach taking too long) is given up: the
-flight comes home with the tourists and the rescue stays accepted. The
-empty pod is left in orbit. The rescued kerbal joins your roster. First
+flight comes home with the tourists and the rescue stays accepted. Once
+the game completes the rescue contract, the empty pod is discarded, as
+the tracking station's "terminate" does (nothing is recovered from it);
+`--keep-rescue-pods` leaves it in orbit. A pod is only discarded when its
+name leads to exactly one empty vessel; otherwise the script says so and
+leaves it to you. The rescued kerbal joins your roster. First
 real rescue (Samlin, 80 km pod): the timed launch, the rendezvous and the
 hold near the pod worked; the EVA needed help, which led to the changes
 above, not yet flown again.

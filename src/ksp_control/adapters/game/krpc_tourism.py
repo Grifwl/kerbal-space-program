@@ -45,6 +45,7 @@ from ksp_control.adapters.game.krpc_connection import (
 )
 from ksp_control.adapters.game.satellite_text import moved_vessel
 from ksp_control.application.ports import (
+    DiscardOutcome,
     EvaState,
     GameUnavailableError,
     KerbalHold,
@@ -1074,6 +1075,41 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
             return [] if remote is None else [str(member.name) for member in remote.crew]
 
         return self._call(read)
+
+    def discard_abandoned_vessel(self, vessel: str) -> DiscardOutcome:
+        """Remove an empty vessel from the game, as the tracking station does.
+
+        Only ``SpaceCenter.vessels`` is searched, not the fallbacks of
+        ``_find_vessel`` (the target, a kerbal on EVA...): removing a
+        vessel cannot be undone, so it must be a plain, unambiguous match.
+        kRPC refuses to terminate the active vessel; it is checked first
+        anyway, for a clear answer.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            ``DiscardOutcome.DISCARDED`` when ``Vessel.terminate`` was
+            called (the game removes it a moment later), else why not.
+        """
+        def discard(conn: Any) -> DiscardOutcome:
+            space_center = conn.space_center
+            matches = [v for v in space_center.vessels if str(v.name) == vessel]
+            if not matches:
+                return DiscardOutcome.NOT_FOUND
+            if len(matches) > 1:
+                return DiscardOutcome.AMBIGUOUS
+            remote, = matches
+            # Outside the flight scene no vessel is being flown.
+            if (read_scene(conn) is GameScene.FLIGHT
+                    and space_center.active_vessel == remote):
+                return DiscardOutcome.ACTIVE
+            if list(remote.crew):
+                return DiscardOutcome.CREWED
+            remote.terminate()
+            return DiscardOutcome.DISCARDED
+
+        return self._call(discard)
 
     def relative_state(self, vessel: str) -> RelativeState | None:
         """Where another vessel is and how it moves, from the active vessel.

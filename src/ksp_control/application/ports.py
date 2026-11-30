@@ -1065,6 +1065,21 @@ class EvaState:
     on_ladder: bool = False
 
 
+class DiscardOutcome(Enum):
+    """What came of asking the game to discard an abandoned vessel.
+
+    Discarding (KSP's "terminate" in the tracking station) removes the
+    vessel for good, so the port refuses whenever the name does not lead
+    to exactly one empty vessel that is not being flown.
+    """
+
+    DISCARDED = "discarded"
+    NOT_FOUND = "no vessel by that name"
+    AMBIGUOUS = "several vessels share that name"
+    CREWED = "someone is still aboard"
+    ACTIVE = "it is the vessel being flown"
+
+
 class RescuePort(ABC):
     """What a tourist flight needs from the game to rescue a stranded kerbal.
 
@@ -1117,6 +1132,23 @@ class RescuePort(ABC):
         Returns:
             The names of the kerbals aboard (empty when there is no such
             vessel).
+        """
+
+    @abstractmethod
+    def discard_abandoned_vessel(self, vessel: str) -> DiscardOutcome:
+        """Remove an empty vessel from the game, as the tracking station does.
+
+        Meant for the pod a rescue leaves behind once its contract is
+        completed. Nothing is recovered (no funds, no science). The game
+        is only asked to remove it when exactly one vessel has that name,
+        nobody is aboard and it is not the vessel being flown.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            ``DiscardOutcome.DISCARDED`` when the game was asked to remove
+            it (it does so a moment later), else why it was left alone.
         """
 
     @abstractmethod

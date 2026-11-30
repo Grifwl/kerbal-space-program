@@ -29,7 +29,9 @@ flight may take at the worst. When a game alarm goes off within that time
 as usual, and the rescue waits, accepted, for the next round. Otherwise
 the craft flies without a pilot (the probe core commands it), which
 leaves the pilot's seat for the rescued kerbal; a round with a rescue
-and no tourists still flies.
+and no tourists still flies. Once the game completes the rescue contract,
+the empty pod left in orbit is discarded, as the tracking station's
+"terminate" does (``discard_rescue_pods``).
 
 When a flight would leave seats empty, unwanted offers may be declined one
 at a time so that KSP offers others in their place (``OfferCleanup``):
@@ -50,6 +52,7 @@ from enum import Enum
 from typing import TypeVar
 
 from ksp_control.application.ports import (
+    DiscardOutcome,
     GameUnavailableError,
     RescuePort,
     SatelliteMissionsPort,
@@ -165,6 +168,9 @@ class CampaignOptions:
             (to buy a technology, say); ``None``: never.
         rescue: The craft has a probe core: each flight may also rescue
             a kerbal stranded in low orbit, flying without a pilot.
+        discard_rescue_pods: Once a rescue contract is completed, remove
+            the empty pod the kerbal was taken from (it would otherwise
+            stay in orbit for good, cluttering the tracking station).
     """
 
     craft: str
@@ -183,6 +189,7 @@ class CampaignOptions:
     alarm_margin: float | None = 3600.0
     target_science: float | None = None
     rescue: bool = False
+    discard_rescue_pods: bool = True
 
     @property
     def declines(self) -> bool:
@@ -894,6 +901,8 @@ class TourismCampaign:
             status = self._retry(lambda: self._game.contract_status(rescue.contract_id))
             if status is ContractStatus.COMPLETED:
                 logger.info("Rescue of %s completed", rescue.kerbal)
+                if self._options.discard_rescue_pods:
+                    self._discard_pod(rescue)
                 return rescue.kerbal
             if status is not ContractStatus.ACTIVE:
                 break
@@ -901,6 +910,28 @@ class TourismCampaign:
         logger.warning("%s came home, but the rescue contract is not completed (%s); check it "
                        "in Mission Control", rescue.kerbal, status.value)
         return None
+
+    def _discard_pod(self, rescue: RescuePlan) -> None:
+        """Remove the empty pod of a completed rescue from the game.
+
+        Only called once the contract is completed: before that the pod
+        may still be needed (a rescue given up flies again later). The
+        port leaves the vessel alone unless its name leads to exactly one
+        empty vessel that is not being flown.
+
+        Args:
+            rescue: The completed rescue; ``rescue.vessel`` is the pod.
+        """
+        port = self._rescue_port
+        assert port is not None
+        outcome = self._retry(lambda: port.discard_abandoned_vessel(rescue.vessel))
+        if outcome is DiscardOutcome.DISCARDED:
+            logger.info("Discarded %s, the empty pod %s was rescued from", rescue.vessel,
+                        rescue.kerbal)
+        else:
+            logger.warning("%s, the pod %s was rescued from, was not discarded (%s); discard "
+                           "it by hand in the tracking station if you wish", rescue.vessel,
+                           rescue.kerbal, outcome.value)
 
     def _check_crew(self, plan: PassengerPlan) -> PassengerPlan:
         """Learn the craft's seats on the pad and see who really boarded.
