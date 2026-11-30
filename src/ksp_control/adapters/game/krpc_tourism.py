@@ -1317,6 +1317,40 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
 
         return self._call(act)
 
+    def move_to_cabin(self, vessel: str, kerbal: str) -> str | None:
+        """Move a crew member into a part that is not a command pod.
+
+        kRPC's ``SpaceCenter.transfer_crew`` moves a crew member between
+        two parts of one vessel, as the game's crew transfer does (the
+        same call ``free_command_seat`` uses).
+
+        Args:
+            vessel: The vessel.
+            kerbal: Full name of a crew member on board.
+
+        Returns:
+            The title of the part the kerbal is now in, or ``None``.
+        """
+        def act(conn: Any) -> str | None:
+            home = _find_vessel(conn, vessel, self._vessels_seen)
+            if home is None:
+                return None
+            parts = [p for p in home.parts.all if int(p.crew_capacity) > 0]
+            where = next((p for p in parts if any(str(m.name) == kerbal for m in p.crew)), None)
+            if where is None:
+                return None
+            if not _is_command(where):
+                return str(where.title)
+            cabin = next((p for p in parts if not _is_command(p)
+                          and int(p.crew_capacity) > len(list(p.crew))), None)
+            if cabin is None:
+                return None
+            member = next(m for m in where.crew if str(m.name) == kerbal)
+            conn.space_center.transfer_crew(member, cabin)
+            return str(cabin.title)
+
+        return self._call(act)
+
     def translate(self, right: float, forward: float, up: float) -> None:
         """Set the translation controls of the active vessel.
 

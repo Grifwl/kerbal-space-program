@@ -30,6 +30,23 @@ without a pilot by its probe core, picks the kerbal up on its way:
    velocity that brings the kerbal to the side of the seat's part and
    round it (``ring_target``) until the game reports a hatch.
 
+When a flight leaves a passenger seat empty it may take on a second
+rescue (``MAX_RESCUES``). The first kerbal picked up moves to a passenger
+cabin, which frees the command pod's seat by the hatch, and the craft goes
+on from the first pod's orbit to the second pod:
+
+7. **Order**: the pod reached first is the one that makes the whole route
+   cheaper in delta-v (``rescue_order``): mostly, turning the plane in the
+   higher (slower) of the two orbits, a launch timed for the intercept
+   when one pod is equatorial, and the climb and the deorbit.
+8. **Plane change** into the second pod's plane, at the node.
+9. **Phasing**: pods in low orbit sit at similar heights, so from one the
+   other may take days to come round to the right place for the
+   intercept. The craft then first moves to the circular orbit, above or
+   below, that brings the intercept within ``TRANSFER_INTERCEPT_WAIT`` for
+   the least delta-v (``plan_phasing``).
+10. **Intercept**, velocity match, close-in and EVA as for the first pod.
+
 Vectors use the inertial frame of ``constellation.Orbit``.
 """
 
@@ -43,6 +60,7 @@ from ksp_control.domain.constellation import Orbit, Vector
 from ksp_control.domain.satellite import (
     PlannedBurn,
     TargetOrbit,
+    relative_inclination,
     true_anomaly_of_direction,
 )
 from ksp_control.domain.tourism import ContractStatus
@@ -87,6 +105,32 @@ LOWEST_PARKING = 75_000.0
 # Name of the intercept burn and of the velocity matching burn.
 INTERCEPT = "Intercept"
 MATCH_VELOCITY = "Match velocity"
+# Names of the two burns of a detour by a phasing orbit.
+PHASING = "Phasing"
+PHASING_ORBIT = "Phasing orbit"
+# A flight rescues two kerbals at most: the second takes a passenger seat,
+# and every further one would cost another rendezvous and its delta-v.
+MAX_RESCUES = 2
+# Longest wait for the intercept of the second pod of a flight, in game
+# seconds. Rescue pods in low orbit sit at similar heights, and from one
+# of them the other drifts by so slowly that the moment for the intercept
+# may be days away: when it is beyond this, the craft first moves to a
+# phasing orbit that brings it within. The shorter the wait, the further
+# that orbit and the dearer: between pods at 80 and 88 km, over every
+# phase, 44 m/s on average and 100 at the worst with 6 hours (one Kerbin
+# day), but 100 and 219 m/s with 3 hours. Game time costs little (the
+# wait is warped through), delta-v is short on a tourist craft.
+TRANSFER_INTERCEPT_WAIT = 21_600.0
+# Furthest from its orbit a phasing orbit may be, and the search step, in
+# metres.
+MAX_PHASING_GAP = 150_000.0
+PHASING_STEP = 1_000.0
+# Periapsis of the deorbit burn assumed when comparing rescue orders, in
+# metres (the tourist flights' default).
+DEORBIT_REFERENCE = 35_000.0
+# The other order of two rescues is only taken when it saves more than
+# this, in m/s.
+ORDER_TOLERANCE = 1.0
 
 # Every stock kerbal is called "<first name> Kerman".
 _KERBAL = re.compile(r"(\S+ Kerman)\b")
@@ -159,14 +203,36 @@ def choose_rescue(contracts: list[RescueContract], body: str = "Kerbin") -> Resc
     Returns:
         The contract, or ``None``.
     """
+    chosen = choose_rescues(contracts, body, 1)
+    return chosen[0] if chosen else None
+
+
+def choose_rescues(contracts: list[RescueContract], body: str = "Kerbin",
+                   count: int = 1) -> list[RescueContract]:
+    """Pick up to ``count`` rescues to fly: accepted ones first, then the best offers.
+
+    Accepted rescues always come before offers (they are already paid
+    for, and the game may fail them if they wait too long); within each
+    group the best paid come first. Only low-orbit rescues around the
+    body, whose kerbal is still waiting, count.
+
+    Args:
+        contracts: Every rescue contract, offered or active.
+        body: Body launched from.
+        count: Most rescues wanted.
+
+    Returns:
+        The contracts, in that order (fewer than ``count`` when there are
+        not enough).
+    """
     def flyable(contract: RescueContract) -> bool:
         return contract.body == body and contract.low_orbit and not contract.picked_up
 
-    active = [c for c in contracts if c.status is ContractStatus.ACTIVE and flyable(c)]
-    if active:
-        return max(active, key=lambda c: c.reward)
-    offers = [c for c in contracts if c.status is ContractStatus.OFFERED and flyable(c)]
-    return max(offers, key=lambda c: c.reward, default=None)
+    def best_first(status: ContractStatus) -> list[RescueContract]:
+        group = [c for c in contracts if c.status is status and flyable(c)]
+        return sorted(group, key=lambda c: c.reward, reverse=True)
+
+    return (best_first(ContractStatus.ACTIVE) + best_first(ContractStatus.OFFERED))[:count]
 
 
 # ----------------------------------------------------------- the rendezvous
@@ -411,6 +477,220 @@ def plan_intercept(chaser: Orbit, target: Orbit, after: float,
             return PlannedBurn(INTERCEPT, burn_ut, delta_v), arrival
         ut, previous = nxt, error
     return None
+
+
+# ------------------------------------------------- two rescues in one flight
+
+
+def _hohmann(mu: float, radius_a: float, radius_b: float) -> float:
+    """Delta-v of both burns of a transfer between two circular orbits.
+
+    Args:
+        mu: Gravitational parameter, in m^3/s^2.
+        radius_a: Radius of one orbit, in metres.
+        radius_b: Radius of the other, in metres.
+
+    Returns:
+        The total, in m/s (the same either way).
+    """
+    axis = (radius_a + radius_b) / 2.0
+    return (abs(_speed_change(mu, radius_a, radius_a, radius_b))
+            + abs(_speed_change(mu, radius_b, axis, radius_b)))
+
+
+def _timed_launch_possible(orbit: Orbit) -> bool:
+    """Whether a launch to this pod is timed for the intercept (see the module).
+
+    Args:
+        orbit: The pod's orbit.
+
+    Returns:
+        True for a (nearly) equatorial pod.
+    """
+    return math.degrees(orbit.inclination) <= FREE_LAUNCH_INCLINATION
+
+
+def rescue_route_delta_v(first: Orbit, second: Orbit, body_radius: float,
+                         deorbit_periapsis: float = DEORBIT_REFERENCE) -> float:
+    """Rough delta-v of a flight that rescues two pods in the given order.
+
+    What changes with the order is counted, from a reference low orbit
+    just above the atmosphere back to the deorbit:
+
+    - the climb above that reference to the parking orbit of the first pod
+      (nearer it after a launch timed for the intercept, see
+      ``parking_altitude``);
+    - the rendezvous with the first pod (as the intercept and the velocity
+      match: a transfer between the two orbits);
+    - the way to the second pod: the plane change, done in the first pod's
+      orbit (cheaper the higher and slower that is), and the transfer
+      between the two orbits;
+    - the deorbit burn from the second pod's orbit.
+
+    The phasing the second rendezvous may need is left out: it costs about
+    the same either way.
+
+    Args:
+        first: The orbit of the pod reached first.
+        second: The orbit of the pod reached last.
+        body_radius: Radius of the body, in metres.
+        deorbit_periapsis: Periapsis the deorbit burn aims for, in metres.
+
+    Returns:
+        The delta-v, in m/s.
+    """
+    mu = first.mu
+    gap = TIMED_PHASING_GAP if _timed_launch_possible(first) else PHASING_GAP
+    parking = body_radius + parking_altitude(first.periapsis_radius - body_radius,
+                                             first.apoapsis_radius - body_radius, gap=gap)
+    climb = _hohmann(mu, body_radius + LOWEST_PARKING, parking)
+    meet_first = _hohmann(mu, parking, first.semi_major_axis)
+    turn = relative_inclination(first.normal, second.normal)
+    plane = 2.0 * math.sqrt(mu / first.semi_major_axis) * math.sin(turn / 2.0)
+    move = _hohmann(mu, first.semi_major_axis, second.semi_major_axis)
+    home = abs(_speed_change(mu, second.apoapsis_radius, second.semi_major_axis,
+                             body_radius + deorbit_periapsis))
+    return climb + meet_first + plane + move + home
+
+
+def rescue_order(first: Orbit, second: Orbit, body_radius: float,
+                 deorbit_periapsis: float = DEORBIT_REFERENCE) -> bool:
+    """Whether two pods are best rescued in the order given.
+
+    Args:
+        first: The orbit of the pod given first.
+        second: The orbit of the pod given second.
+        body_radius: Radius of the body, in metres.
+        deorbit_periapsis: Periapsis the deorbit burn aims for, in metres.
+
+    Returns:
+        True to keep the order, False to swap it (only when that saves
+        more than ``ORDER_TOLERANCE``).
+    """
+    kept = rescue_route_delta_v(first, second, body_radius, deorbit_periapsis)
+    swapped = rescue_route_delta_v(second, first, body_radius, deorbit_periapsis)
+    return not swapped < kept - ORDER_TOLERANCE
+
+
+@dataclass(frozen=True)
+class PhasingPlan:
+    """A detour by a circular orbit so the next intercept comes soon enough.
+
+    From one pod's orbit another one at a similar height drifts by very
+    slowly: the moment for the intercept may be days away. A circular
+    orbit further from the target's makes the two drift faster.
+
+    Attributes:
+        burn: The first burn, which puts the far side of the orbit at the
+            phasing orbit's height; the second, half a lap later, makes it
+            circular there (``plan_circularization``).
+        radius: Radius of the phasing orbit, in metres.
+        wait: Expected wait in it until the intercept burn, in seconds.
+        delta_v: Delta-v of both phasing burns and of the intercept and
+            velocity match from there, in m/s.
+    """
+
+    burn: PlannedBurn
+    radius: float
+    wait: float
+    delta_v: float
+
+    @property
+    def raises(self) -> bool:
+        """Whether the phasing orbit is above the orbit now."""
+        return self.burn.prograde > 0
+
+
+def plan_phasing(chaser: Orbit, target: Orbit, after: float, max_wait: float,
+                 lowest_radius: float, max_gap: float = MAX_PHASING_GAP,
+                 step: float = PHASING_STEP) -> PhasingPlan | None:
+    """The cheapest phasing orbit whose intercept comes within ``max_wait``.
+
+    Every circular orbit up to ``max_gap`` above or below the chaser's (but
+    not below ``lowest_radius``) is tried: a transfer of half an ellipse
+    takes the chaser there, and ``intercept_wait`` tells how long it would
+    then wait for the intercept of the target. Of those within
+    ``max_wait``, the one with the least delta-v in all (the way there,
+    the intercept and the velocity match) is taken.
+
+    Args:
+        chaser: The chaser's orbit, nearly circular and in the target's
+            plane.
+        target: The target's orbit.
+        after: Universal time of the first burn, in seconds.
+        max_wait: Longest wait for the intercept in the phasing orbit, in
+            seconds.
+        lowest_radius: Lowest radius the phasing orbit may have, in metres.
+        max_gap: Furthest from the chaser's radius tried, in metres.
+        step: Search step, in metres.
+
+    Returns:
+        The plan, or ``None`` when no orbit tried gives a short enough wait.
+    """
+    mu = chaser.mu
+    start = chaser.radius_at(after)
+    longitude = true_longitude(chaser, after)
+    best: PhasingPlan | None = None
+    gap = step
+    while gap <= max_gap:
+        for radius in (start + gap, start - gap):
+            if radius < lowest_radius:
+                continue
+            axis = (start + radius) / 2.0
+            arrival = after + math.pi * math.sqrt(axis ** 3 / mu)
+            # Half a lap later the chaser is on the opposite side.
+            wait = intercept_wait(radius, longitude + math.pi, target, arrival)
+            if wait > max_wait:
+                continue
+            delta_v = _hohmann(mu, start, radius) + _hohmann(mu, radius, target.semi_major_axis)
+            if best is None or delta_v < best.delta_v:
+                burn = PlannedBurn(PHASING, after,
+                                   _speed_change(mu, start, chaser.semi_major_axis, radius))
+                best = PhasingPlan(burn, radius, wait, delta_v)
+        gap += step
+    return best
+
+
+def plan_circularization(orbit: Orbit, after: float, at_apoapsis: bool) -> PlannedBurn:
+    """Burn that makes an orbit circular at one of its apsides.
+
+    Args:
+        orbit: The orbit now.
+        after: Universal time to search the apsis from, in seconds.
+        at_apoapsis: Burn at the apoapsis (raising the periapsis to it),
+            or else at the periapsis (lowering the apoapsis).
+
+    Returns:
+        The burn, prograde at the apoapsis, retrograde at the periapsis.
+    """
+    if at_apoapsis:
+        ut, radius = orbit.next_apoapsis(after), orbit.apoapsis_radius
+    else:
+        ut, radius = orbit.next_periapsis(after), orbit.periapsis_radius
+    return PlannedBurn(PHASING_ORBIT, ut,
+                       _speed_change(orbit.mu, radius, orbit.semi_major_axis, radius))
+
+
+def estimate_transfer_time(first: Orbit, second: Orbit, max_wait: float) -> float:
+    """Game seconds the second rescue of a flight adds, at the worst.
+
+    A lap of the first pod's orbit for the plane change, another for the
+    detour by a phasing orbit (half a lap to get there, and the burn that
+    makes it circular), the wait for the intercept, half the transfer
+    orbit and half an hour to close in and bring the kerbal aboard.
+
+    Args:
+        first: The orbit of the pod reached first (where the craft starts).
+        second: The orbit of the second pod.
+        max_wait: Longest wait allowed for the intercept, in seconds.
+
+    Returns:
+        Seconds.
+    """
+    mu = first.mu
+    half_transfer = math.pi * math.sqrt(
+        ((first.semi_major_axis + second.semi_major_axis) / 2.0) ** 3 / mu)
+    return 2.0 * first.period + max_wait + half_transfer + 1_800.0
 
 
 def closest_approach(chaser: Orbit, target: Orbit, around: float, span: float = 600.0,

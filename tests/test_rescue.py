@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +26,11 @@ from ksp_control.application.tourism_campaign import (
     CampaignOptions,
     TourismCampaign,
 )
-from ksp_control.application.tourism_flight import FlightReport, NoControlError
+from ksp_control.application.tourism_flight import (
+    FlightReport,
+    NoControlError,
+    TourismFlightDirector,
+)
 from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.rescue import (
     INTERCEPT,
@@ -34,8 +39,13 @@ from ksp_control.domain.rescue import (
     ASCENT_DOWNRANGE,
     ASCENT_TIME,
     WANTED_INTERCEPT_WAIT,
+    LOWEST_PARKING,
+    PHASING,
+    PHASING_ORBIT,
+    TRANSFER_INTERCEPT_WAIT,
     approach_velocity,
     choose_rescue,
+    choose_rescues,
     closest_approach,
     estimate_rescue_time,
     is_low_orbit,
@@ -44,14 +54,23 @@ from ksp_control.domain.rescue import (
     match_velocity_burn,
     parking_altitude,
     phased_launch,
+    plan_circularization,
     plan_intercept,
+    plan_phasing,
+    rescue_order,
     ring_target,
     solve_translation,
     synodic_period,
     true_longitude,
 )
 from ksp_control.domain.satellite import BodyRotation, PlannedBurn, orbit_after
-from ksp_control.domain.tourism import ContractStatus, GameAlarm, Mission, Propulsion
+from ksp_control.domain.tourism import (
+    ContractStatus,
+    FlightProfile,
+    GameAlarm,
+    Mission,
+    Propulsion,
+)
 from tests.test_tourism import ORBIT, SUBORBITAL, FakeGame, FakeRecovery, contract
 
 MU = 3.5316e12
@@ -93,6 +112,45 @@ def test_the_accepted_rescue_comes_first_then_the_best_low_orbit_offer():
     assert choose_rescue(offers + [rescue("mine", ContractStatus.ACTIVE, 1)]).contract_id == "mine"
     assert choose_rescue([rescue("done", ContractStatus.ACTIVE, picked_up=True)]) is None
     assert choose_rescue([rescue("high", low=False)]) is None
+
+
+def test_up_to_two_rescues_accepted_ones_first_then_the_best_offers():
+    contracts = [rescue("a", reward=80_000), rescue("b", reward=100_000),
+                 rescue("mine", ContractStatus.ACTIVE, 1), rescue("high", low=False)]
+    assert [c.contract_id for c in choose_rescues(contracts, count=2)] == ["mine", "b"]
+    assert [c.contract_id for c in choose_rescues(contracts, count=1)] == ["mine"]
+    assert choose_rescues([], count=2) == []
+
+
+def test_the_order_of_two_rescues_turns_the_plane_where_it_is_cheaper():
+    low = circular(80_000.0, inclination=6.0)
+    high = circular(200_000.0, inclination=1.5)
+    # From the higher, slower orbit the plane change costs less.
+    assert not rescue_order(low, high, RADIUS)
+    assert rescue_order(high, low, RADIUS)
+    # The same orbit both ways: the order given stays.
+    assert rescue_order(circular(90_000.0), circular(90_000.0), RADIUS)
+
+
+def test_a_phasing_orbit_brings_a_far_intercept_within_the_wait():
+    # Pods at 80 and 88 km drift round each other in about 30 hours.
+    first = circular(80_000.0, inclination=0.0, phase=0.0)
+    lowest = RADIUS + LOWEST_PARKING
+    for phase in (2.0, 3.0, 4.0, 5.0):
+        second = circular(88_000.0, inclination=0.0, phase=phase)
+        assert plan_intercept(first, second, 0.0, max_wait=TRANSFER_INTERCEPT_WAIT) is None
+        phasing = plan_phasing(first, second, 0.0, TRANSFER_INTERCEPT_WAIT, lowest)
+        assert phasing is not None and phasing.burn.label == PHASING
+        assert phasing.radius >= lowest and phasing.wait <= TRANSFER_INTERCEPT_WAIT
+        transfer = orbit_after(first, phasing.burn)
+        circularize = plan_circularization(transfer, phasing.burn.ut + 1.0, phasing.raises)
+        assert circularize.label == PHASING_ORBIT
+        parked = orbit_after(transfer, circularize)
+        assert parked.eccentricity < 0.001
+        assert parked.semi_major_axis == pytest.approx(phasing.radius, rel=0.001)
+        # From there the intercept comes when the plan said.
+        burn, _ = plan_intercept(parked, second, circularize.ut + 1.0)
+        assert burn.ut - phasing.burn.ut <= TRANSFER_INTERCEPT_WAIT + parked.period
 
 
 def test_parking_orbit_below_the_pod_or_above_when_it_is_too_low():
@@ -408,6 +466,41 @@ def test_without_enough_delta_v_the_rescue_is_given_up_before_any_burn():
     assert sim.burns == []
 
 
+def test_the_second_rescue_detours_by_a_phasing_orbit_when_the_intercept_is_far():
+    # The craft holds by the first pod (80 km); the second is at 88 km.
+    sim = RescueSim(circular(80_000.0, inclination=0.0, phase=0.0),
+                    circular(88_000.0, inclination=0.0, phase=2.0))
+    plan = replace(PLAN, max_intercept_wait=TRANSFER_INTERCEPT_WAIT,
+                   lowest_radius=RADIUS + LOWEST_PARKING)
+    assert _operation(sim).pick_up(plan, "Cruise", spare_delta_v=1_000.0)
+    assert [b.label for b in sim.burns] == [PHASING, PHASING_ORBIT, INTERCEPT, MATCH_VELOCITY]
+    assert sim.burns[2].ut - sim.burns[0].ut <= TRANSFER_INTERCEPT_WAIT + 7_200.0
+    assert "Samlin Kerman" in sim.home_crew
+
+
+def test_a_phasing_detour_beyond_the_spare_delta_v_burns_nothing():
+    sim = RescueSim(circular(80_000.0, inclination=0.0, phase=0.0),
+                    circular(88_000.0, inclination=0.0, phase=2.0))
+    plan = replace(PLAN, max_intercept_wait=TRANSFER_INTERCEPT_WAIT,
+                   lowest_radius=RADIUS + LOWEST_PARKING)
+    assert not _operation(sim).pick_up(plan, "Cruise", spare_delta_v=60.0)
+    assert sim.burns == []
+
+
+def test_the_first_rescued_kerbal_moves_to_a_passenger_cabin(caplog):
+    caplog.set_level("INFO")
+    sim = _sim()
+    moves = []
+    sim.move_to_cabin = lambda vessel, kerbal: moves.append(kerbal) or "Mk1 Crew Cabin"
+    _operation(sim).move_to_cabin("Samlin Kerman", "Cruise")
+    assert moves == ["Samlin Kerman"]
+    assert "moves to Mk1 Crew Cabin" in caplog.text
+    # No room anywhere: only reported, the next EVA frees a seat as it can.
+    sim.move_to_cabin = lambda vessel, kerbal: None
+    _operation(sim).move_to_cabin("Samlin Kerman", "Cruise")
+    assert "No passenger cabin" in caplog.text
+
+
 def test_a_refused_eva_falls_back_to_the_player():
     sim = _sim()
     sim.eva_refused = True
@@ -480,16 +573,15 @@ class RescueFlight:
     def __init__(self, game: RescueGame, no_control: bool = False) -> None:
         self.game = game
         self.no_control = no_control
-        self.rescues: list[RescuePlan | None] = []
+        self.rescues: list[tuple[RescuePlan, ...]] = []
 
-    def __call__(self, mission, orbit_visited, hop_helps=True, rescue=None) -> FlightReport:
-        self.rescues.append(rescue)
+    def __call__(self, mission, orbit_visited, hop_helps=True, rescues=()) -> FlightReport:
+        self.rescues.append(tuple(rescues))
         if self.no_control:
             raise NoControlError("Cruise cannot be controlled")
-        if rescue is not None:
-            self.game.picked_up.append(rescue.kerbal)
+        self.game.picked_up.extend(r.kerbal for r in rescues)
         return FlightReport("Passatgers v1.1", True, 112_000.0, "splashed", reached_orbit=True,
-                            rescued=None if rescue is None else True)
+                            rescued=tuple(r.kerbal for r in rescues))
 
 
 def _rescue_campaign(game: RescueGame, flight: RescueFlight | None = None, **options):
@@ -508,24 +600,99 @@ def _orbit_tourists():
                      destinations=(SUBORBITAL, ORBIT))]
 
 
+def _two_rescues():
+    return [rescue("r1"), rescue("r2", reward=90_000, kerbal="Podtreyo Kerman"),
+            rescue("r3", reward=50_000, kerbal="Bill Kerman")]
+
+
 def test_a_rescue_flight_goes_without_pilot_and_completes_the_rescue():
-    game = RescueGame(_orbit_tourists(), [rescue("r1"), rescue("r2", reward=90_000,
-                                                               kerbal="Podtreyo Kerman")])
-    campaign, fly = _rescue_campaign(game)
+    # Every passenger seat taken: one rescue, for the pilot's seat.
+    game = RescueGame(_orbit_tourists(), _two_rescues(), capacity=3)
+    campaign, fly = _rescue_campaign(game, seats=2)
     result = campaign.run()
     (craft, crew), = game.launches
     assert crew == ["Lanfala Kerman", "Seebreto Kerman"]     # no pilot aboard
-    plan, = fly.rescues
+    (plan,), = fly.rescues
     assert plan.kerbal == "Podtreyo Kerman" and plan.vessel == "Podtreyo's Pod"
     assert plan.parking_altitude == pytest.approx(212_000.0)
     assert plan.window is not None and plan.planned_intercept_wait is None
+    assert plan.max_intercept_wait is None                    # bounded by the parking orbit
     flight, = result.flights
-    assert flight.pilot == PROBE_CORE and flight.rescued == "Podtreyo Kerman"
+    assert flight.pilot == PROBE_CORE and flight.rescued == ("Podtreyo Kerman",)
     assert flight.mission is Mission.ORBITAL
     # Only what is paid on completion counts for the flight.
     assert flight.contract_rewards >= 70_000.0
     assert game.rescues["r2"].status is ContractStatus.COMPLETED
     assert game.rescues["r1"].status is ContractStatus.OFFERED   # one at a time
+
+
+def test_by_default_one_rescue_even_with_empty_seats():
+    game = RescueGame(_orbit_tourists(), _two_rescues())     # 2 tourists, 4 seats
+    campaign, fly = _rescue_campaign(game)
+    campaign.run()
+    (only,), = fly.rescues
+    assert only.kerbal == "Podtreyo Kerman"
+    assert game.rescues["r1"].status is ContractStatus.OFFERED
+
+
+def test_an_empty_passenger_seat_takes_two_rescues_never_more():
+    game = RescueGame(_orbit_tourists(), _two_rescues())     # 2 tourists, 4 seats
+    campaign, fly = _rescue_campaign(game, max_rescues=2)
+    result = campaign.run()
+    (first, second), = fly.rescues
+    assert {first.kerbal, second.kerbal} == {"Podtreyo Kerman", "Samlin Kerman"}
+    # The launch is for the first pod; the second is reached from it, with
+    # a phasing orbit if the intercept would be too far away.
+    assert first.window is not None and second.window is None
+    assert first.max_intercept_wait is None
+    assert second.max_intercept_wait == TRANSFER_INTERCEPT_WAIT
+    assert second.lowest_radius == pytest.approx(RADIUS + 75_000.0)
+    assert second.duration > first.duration
+    flight, = result.flights
+    assert set(flight.rescued) == {"Podtreyo Kerman", "Samlin Kerman"}
+    assert flight.completed == 3                              # both rescues and the tourists
+    assert flight.contract_rewards >= 130_000.0
+    assert game.rescues["r3"].status is ContractStatus.OFFERED   # never a third
+
+
+def test_two_rescues_go_in_the_cheaper_order():
+    game = RescueGame([], [rescue("r1"), rescue("r2", reward=90_000, kerbal="Podtreyo Kerman")])
+    # Podtreyo, the best paid, is chosen first, but Samlin's pod is the one
+    # whose plane is cheaper to leave: it is higher, so slower.
+    orbits = {"Podtreyo's Pod": circular(80_000.0, inclination=6.0),
+              "Samlin's Pod": circular(200_000.0, inclination=1.5)}
+    game.vessel_orbit = lambda vessel: orbits[vessel]
+    campaign, fly = _rescue_campaign(game, max_rescues=2)
+    campaign.run()
+    (first, second), = fly.rescues
+    assert (first.kerbal, second.kerbal) == ("Samlin Kerman", "Podtreyo Kerman")
+    # The launch goes for Samlin's pod.
+    assert first.parking_altitude == pytest.approx(100_000.0)
+
+
+def test_a_craft_with_fewer_free_seats_than_planned_leaves_the_second_rescue():
+    # Planned with the 4 seats assumed; the craft on the pad has only 2.
+    game = RescueGame(_orbit_tourists(), _two_rescues(), capacity=3)
+    campaign, fly = _rescue_campaign(game, max_rescues=2)
+    result = campaign.run()
+    (only,), = fly.rescues
+    assert only.kerbal == "Podtreyo Kerman"
+    assert result.flights[0].rescued == ("Podtreyo Kerman",)
+    assert game.rescues["r1"].status is ContractStatus.ACTIVE   # kept for next time
+
+
+def test_an_alarm_within_the_second_rescue_postpones_only_that_one():
+    game = RescueGame(_orbit_tourists(), _two_rescues())
+    probe, _ = _rescue_campaign(RescueGame(_orbit_tourists(), _two_rescues()), max_rescues=2)
+    probe.run()
+    (first, second), = probe._fly.rescues
+    # Between the end of the first rescue and the end of the second.
+    game.alarms = [GameAlarm("Other mission", (first.duration + second.duration) / 2.0)]
+    campaign, fly = _rescue_campaign(game, max_rescues=2)
+    campaign.run()
+    (only,), = fly.rescues
+    assert only.kerbal == first.kerbal
+    assert game.rescues[second.contract_id].status is ContractStatus.ACTIVE
 
 
 def test_the_empty_pod_of_a_completed_rescue_is_discarded():
@@ -549,10 +716,10 @@ def test_the_pod_stays_while_the_rescue_is_not_completed():
     class GivenUp(RescueFlight):
         """Flies the rescue but never picks the kerbal up."""
 
-        def __call__(self, mission, orbit_visited, hop_helps=True, rescue=None):
-            self.rescues.append(rescue)
+        def __call__(self, mission, orbit_visited, hop_helps=True, rescues=()):
+            self.rescues.append(tuple(rescues))
             return FlightReport("Passatgers v1.1", True, 112_000.0, "splashed",
-                                reached_orbit=True, rescued=False)
+                                reached_orbit=True, given_up=tuple(r.kerbal for r in rescues))
 
     campaign, fly = _rescue_campaign(game, GivenUp(game))
     campaign.run()
@@ -565,7 +732,7 @@ def test_a_pod_the_game_will_not_discard_is_only_reported(caplog):
     game.refuse_discard = DiscardOutcome.AMBIGUOUS
     campaign, fly = _rescue_campaign(game)
     result = campaign.run()
-    assert result.flights[0].rescued == "Samlin Kerman"
+    assert result.flights[0].rescued == ("Samlin Kerman",)
     assert "several vessels share that name" in caplog.text
 
 
@@ -574,7 +741,7 @@ def test_an_equatorial_pod_gets_a_launch_timed_for_the_intercept():
     game.vessel_orbit = lambda vessel: circular(80_500.0, inclination=0.05, phase=2.0)
     campaign, fly = _rescue_campaign(game)
     campaign.run()
-    plan, = fly.rescues
+    (plan,), = fly.rescues
     assert plan.planned_intercept_wait == pytest.approx(WANTED_INTERCEPT_WAIT, abs=60.0)
     assert plan.window.heading == 90.0
     # Timed: the parking orbit stays nearer the pod (cheaper), 40 km above.
@@ -589,7 +756,7 @@ def test_an_alarm_within_the_rescue_flight_postpones_the_rescue():
     game.alarms = [GameAlarm("Other mission", 5 * 3_600.0)]
     campaign, fly = _rescue_campaign(game)
     campaign.run()
-    assert fly.rescues == [None]
+    assert fly.rescues == [()]
     (craft, crew), = game.launches
     assert crew[0] in ("Jebediah Kerman", "Valentina Kerman")  # with a pilot
     assert game.rescues["r1"].status is ContractStatus.ACTIVE   # kept for next time
@@ -600,14 +767,14 @@ def test_a_rescue_flies_even_without_tourists():
     campaign, fly = _rescue_campaign(game)
     result = campaign.run()
     assert game.launches == [("Passatgers v1.1", [])]
-    assert result.flights[0].rescued == "Samlin Kerman"
+    assert result.flights[0].rescued == ("Samlin Kerman",)
 
 
 def test_offers_outside_low_orbit_are_left_alone():
     game = RescueGame(_orbit_tourists(), [rescue("high", low=False)])
     campaign, fly = _rescue_campaign(game)
     campaign.run()
-    assert fly.rescues == [None]
+    assert fly.rescues == [()]
     assert game.rescues["high"].status is ContractStatus.OFFERED
 
 
@@ -616,3 +783,61 @@ def test_a_craft_without_probe_core_is_recovered_from_the_pad():
     campaign, fly = _rescue_campaign(game, RescueFlight(game, no_control=True))
     with pytest.raises(CampaignError, match="probe core"):
         campaign.run()
+
+
+# ------------------------------------------------------------------ director
+
+
+class _Rescuer:
+    """Stands in for the rescue operation inside the flight director."""
+
+    def __init__(self, picks: dict[str, bool]) -> None:
+        self.picks = picks
+        self.calls: list[tuple] = []
+
+    def pick_up(self, plan, home, spare):
+        self.calls.append(("pick_up", plan.kerbal, round(spare)))
+        return self.picks[plan.kerbal]
+
+    def move_to_cabin(self, kerbal, home):
+        self.calls.append(("move_to_cabin", kerbal))
+
+
+class _DirectorPort:
+    """The few game reads ``_pick_up_all`` makes."""
+
+    def read_propulsion(self) -> Propulsion:
+        return Propulsion(thrust=20_000.0, isp=320.0, mass=10_000.0, delta_v=600.0)
+
+    def vessel_orbit(self, vessel: str) -> Orbit:
+        return circular(80_000.0)
+
+
+def _director_with(picks: dict[str, bool]):
+    port = _DirectorPort()
+    director = TourismFlightDirector(port, FlightProfile(), rescue_port=port)
+    director._rescuer = _Rescuer(picks)
+    director._vessel = "Cruise"
+    second = replace(PLAN, contract_id="r2", kerbal="Podtreyo Kerman", vessel="Podtreyo's Pod")
+    director._rescues = (PLAN, second)
+    telemetry = SimpleNamespace(mu=MU, body_radius=RADIUS)
+    director._pick_up_all(telemetry, deorbit=100.0)
+    return director
+
+
+def test_between_two_rescues_the_first_kerbal_moves_to_a_cabin():
+    director = _director_with({"Samlin Kerman": True, "Podtreyo Kerman": True})
+    assert [c[:2] for c in director._rescuer.calls] == [
+        ("pick_up", "Samlin Kerman"), ("move_to_cabin", "Samlin Kerman"),
+        ("pick_up", "Podtreyo Kerman")]
+    # What each rescue may spend: beyond the way home, the reserve and margin.
+    assert director._rescuer.calls[0][2] == 600 - 100 - 100 - 30
+    assert director._rescued == ["Samlin Kerman", "Podtreyo Kerman"]
+
+
+def test_a_rescue_given_up_does_not_stop_the_next_one():
+    director = _director_with({"Samlin Kerman": False, "Podtreyo Kerman": True})
+    assert [c[:2] for c in director._rescuer.calls] == [
+        ("pick_up", "Samlin Kerman"), ("pick_up", "Podtreyo Kerman")]
+    assert director._rescued == ["Podtreyo Kerman"]
+    assert director._given_up == ["Samlin Kerman"]

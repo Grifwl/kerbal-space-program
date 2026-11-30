@@ -17,6 +17,14 @@ Called by the tourist flight once its parking orbit is reached (see
    is measured first, so the guidance does not depend on how the kerbal is
    turned.
 
+A flight may rescue two kerbals. Between the two, the first one moves
+from the command pod to a passenger cabin (``move_to_cabin``), and the
+second rescue starts from the first pod's orbit: when the intercept from
+there would be too far away (``RescuePlan.max_intercept_wait``; pods in
+low orbit drift apart slowly), the craft first moves to a circular
+phasing orbit, above or below, chosen for the least delta-v
+(``domain.rescue.plan_phasing``).
+
 Anything that makes the rendezvous unsafe or impossible (not enough
 delta-v, no intercept found, a miss too wide, the approach taking too long)
 gives the rescue up: the craft stays in its orbit, safe, and the tourist
@@ -59,7 +67,9 @@ from ksp_control.domain.rescue import (
     closest_approach,
     eva_velocity,
     match_velocity_burn,
+    plan_circularization,
     plan_intercept,
+    plan_phasing,
     ring_target,
     solve_translation,
 )
@@ -140,6 +150,18 @@ class RescuePlan:
         planned_intercept_wait: For a launch timed for the intercept, the
             wait from reaching orbit to the intercept burn it aimed for, in
             game seconds; ``None`` otherwise.
+        max_intercept_wait: Longest wait for the intercept from where the
+            craft is, in game seconds; beyond it the craft first moves to
+            a phasing orbit (``domain.rescue.plan_phasing``). ``None``: any
+            wait within a synodic period, never a detour (the first rescue
+            of a flight, whose parking orbit already bounds the wait).
+        lowest_radius: Lowest radius a phasing orbit may have, in metres
+            (needed with ``max_intercept_wait``).
+
+    The launch fields (``parking_altitude``, ``window``,
+    ``planned_intercept_wait``) only matter for the first rescue of a
+    flight; ``duration`` is the whole flight's, up to and including this
+    rescue.
     """
 
     contract_id: str
@@ -150,6 +172,8 @@ class RescuePlan:
     window: LaunchWindow | None
     duration: float
     planned_intercept_wait: float | None = None
+    max_intercept_wait: float | None = None
+    lowest_radius: float | None = None
 
 
 class RescueOperation:
@@ -225,7 +249,14 @@ class RescueOperation:
     # ------------------------------------------------------------ rendezvous
 
     def _rendezvous(self, plan: RescuePlan, spare_delta_v: float) -> None:
-        """Plane change, intercept and velocity match, executed as burns.
+        """Plane change, phasing, intercept and velocity match, executed as burns.
+
+        Everything is planned, and its delta-v checked, before the first
+        burn: a rescue that cannot be afforded leaves the craft where it
+        is. A detour by a phasing orbit is only taken when the plan bounds
+        the intercept wait (``RescuePlan.max_intercept_wait``, the second
+        rescue of a flight) and the intercept from where the craft is
+        would come later than that.
 
         Args:
             plan: The rescue.
@@ -238,28 +269,47 @@ class RescueOperation:
         orbit, target = self._orbits(plan.vessel)
         now = self._port.ut()
         plane = plan_plane_change(orbit, now + 90.0, target.normal)
-        found = plan_intercept(orbit if plane is None else orbit_after(orbit, plane), target,
-                               (plane.ut if plane else now) + 90.0)
-        if found is None:
+        start_orbit = orbit if plane is None else orbit_after(orbit, plane)
+        start = (plane.ut if plane else now) + 90.0
+        found = plan_intercept(start_orbit, target, start, max_wait=plan.max_intercept_wait)
+        phasing = None
+        if found is None and plan.max_intercept_wait is not None:
+            phasing = plan_phasing(start_orbit, target, start, plan.max_intercept_wait,
+                                   plan.lowest_radius or 0.0)
+        plane_dv = plane.delta_v if plane else 0.0
+        if phasing is not None:
+            # Both phasing burns, then the intercept and the match from there.
+            needed = plane_dv + phasing.delta_v + APPROACH_BUDGET
+            how = (f"phasing orbit at {(phasing.radius - target.semi_major_axis) / 1000.0:+,.0f} "
+                   f"km from the pod's, then an intercept in about "
+                   f"{phasing.wait / 60.0:.0f} min")
+        elif found is not None:
+            intercept, _ = found
+            # The velocity match costs about as much as the intercept.
+            needed = plane_dv + 2.0 * abs(intercept.delta_v) + APPROACH_BUDGET
+            how = (f"intercept {abs(intercept.delta_v):.1f} m/s in "
+                   f"{(intercept.ut - now) / 60.0:.0f} min")
+        else:
             raise RescueAborted("no intercept within a synodic period")
-        intercept, arrival = found
-        # The velocity match costs about as much as the intercept.
-        needed = (plane.delta_v if plane else 0.0) + 2.0 * abs(intercept.delta_v) + APPROACH_BUDGET
         aimed = ("" if plan.planned_intercept_wait is None
                  else f" (the launch aimed for {plan.planned_intercept_wait / 60.0:.0f} min)")
-        logger.info("Rescue of %s from %s: plane change %.1f m/s, intercept %.1f m/s in %.0f "
-                    "min%s; about %.0f m/s needed, %.0f m/s spare", plan.kerbal, plan.vessel,
-                    plane.delta_v if plane else 0.0, abs(intercept.delta_v),
-                    (intercept.ut - now) / 60.0, aimed, needed, spare_delta_v)
+        logger.info("Rescue of %s from %s: plane change %.1f m/s, %s%s; about %.0f m/s needed, "
+                    "%.0f m/s spare", plan.kerbal, plan.vessel, plane_dv, how, aimed, needed,
+                    spare_delta_v)
         if needed > spare_delta_v:
             raise RescueAborted(f"not enough delta-v ({spare_delta_v:,.0f} of {needed:,.0f} m/s)")
         if plane is not None:
             self._execute(plane)
+        if phasing is not None:
+            self._phase(plan)
+        if plane is not None or phasing is not None:
+            # Planned again from the real orbit, wherever the burns left it.
             orbit, target = self._orbits(plan.vessel)
             found = plan_intercept(orbit, target, self._port.ut() + 90.0)
             if found is None:
                 raise RescueAborted("no intercept within a synodic period")
-            intercept, arrival = found
+        assert found is not None
+        intercept, arrival = found
         self._execute(intercept)
 
         orbit, target = self._orbits(plan.vessel)
@@ -269,6 +319,32 @@ class RescueOperation:
         if distance > MAX_MISS:
             raise RescueAborted(f"the intercept misses the pod by {distance:,.0f} m")
         self._execute(match_velocity_burn(orbit, target, when))
+
+    def _phase(self, plan: RescuePlan) -> None:
+        """Move to the phasing orbit: out to its height, then circular there.
+
+        The first burn is planned again from the real orbit (the plane
+        change may have shifted it a little), the second from the orbit
+        the first one left.
+
+        Args:
+            plan: The rescue (its pod and wait limit).
+
+        Raises:
+            RescueAborted: When the orbits cannot be read, or no phasing
+                orbit is found any more.
+        """
+        assert plan.max_intercept_wait is not None
+        orbit, target = self._orbits(plan.vessel)
+        phasing = plan_phasing(orbit, target, self._port.ut() + 90.0, plan.max_intercept_wait,
+                               plan.lowest_radius or 0.0)
+        if phasing is None:
+            raise RescueAborted("no phasing orbit brings the intercept soon enough")
+        self._execute(phasing.burn)
+        orbit, _ = self._orbits(plan.vessel)
+        self._execute(plan_circularization(orbit, self._port.ut() + 60.0, phasing.raises))
+        logger.info("In the phasing orbit: the intercept of %s should come in about %.0f min",
+                    plan.vessel, phasing.wait / 60.0)
 
     def _orbits(self, vessel: str) -> tuple[Orbit, Orbit]:
         """Read the craft's orbit and the pod's.
@@ -388,6 +464,30 @@ class RescueOperation:
         # with the autopilot from here on.
         self._port.set_sas(False)
         logger.info("%s is aboard %s", kerbal, home)
+
+    def move_to_cabin(self, kerbal: str, home: str) -> None:
+        """Move a rescued kerbal out of the command pod into a passenger cabin.
+
+        Done between two rescues of one flight: the command pod's seat is
+        the one by a hatch for sure (a crew cabin may have none), so the
+        next kerbal must find it free. A kerbal that cannot move is no
+        reason to stop: ``bring_aboard`` frees a seat in the pod again
+        before the next EVA, moving whoever it can.
+
+        Args:
+            kerbal: Full name of the kerbal just brought aboard.
+            home: Name of the craft (the active vessel).
+        """
+        try:
+            cabin = self._port.move_to_cabin(home, kerbal)
+        except GameUnavailableError as error:
+            logger.warning("%s could not move to a passenger cabin: %s", kerbal, error)
+            return
+        if cabin is None:
+            logger.warning("No passenger cabin of %s has a free seat for %s", home, kerbal)
+        else:
+            logger.info("%s moves to %s, leaving the seat by the hatch for the next rescue",
+                        kerbal, cabin)
 
     def _steady(self, home: str) -> None:
         """Stop the craft turning before the kerbal looks for its hatch.

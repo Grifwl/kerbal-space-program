@@ -22,16 +22,25 @@ left.
 
 With ``rescue`` on (a craft with a probe core), each round may also take
 on one rescue contract: the accepted one, or else the best low-orbit
-offer, which is accepted. Its pod appears with the acceptance, and from
-its orbit come the launch window, the parking orbit and how long the
-flight may take at the worst. When a game alarm goes off within that time
-(plus the alarm margin) the flight carries the tourists only, with a pilot
-as usual, and the rescue waits, accepted, for the next round. Otherwise
-the craft flies without a pilot (the probe core commands it), which
-leaves the pilot's seat for the rescued kerbal; a round with a rescue
-and no tourists still flies. Once the game completes the rescue contract,
-the empty pod left in orbit is discarded, as the tracking station's
-"terminate" does (``discard_rescue_pods``).
+offer, which is accepted. With ``max_rescues`` 2, when the tourists
+leave a passenger seat empty, it takes on two (never more, whatever the
+empty seats): accepted ones first, then the best offers. Each pod appears with the acceptance. With
+two, the one reached first is the one that makes the whole route cheaper
+in delta-v (``domain.rescue.rescue_order``). From the first pod's orbit
+come the launch window, the parking orbit and how long the flight may
+take at the worst, to which the second rescue adds the way from one pod
+to the other. When a game alarm goes off within that time (plus the
+alarm margin) the second rescue waits for a later round, and if the
+first alone does not fit either, the flight carries the tourists only,
+with a pilot as usual; the rescues stay accepted. Otherwise the craft
+flies without a pilot (the probe core commands it), which leaves the
+pilot's seat for the rescued kerbal, and the first kerbal moves to a
+passenger cabin before the second is picked up; a round with rescues and
+no tourists still flies. Should the craft on the pad have fewer free
+seats than planned, the last rescues wait for a later round. Once the
+game completes a rescue contract, the empty pod left in orbit is
+discarded, as the tracking station's "terminate" does
+(``discard_rescue_pods``).
 
 When a flight would leave seats empty, unwanted offers may be declined one
 at a time so that KSP offers others in their place (``OfferCleanup``):
@@ -66,20 +75,31 @@ from ksp_control.application.tourism_flight import (
     NotEnoughDeltaVError,
 )
 from ksp_control.application.vessel_recovery import VesselRecoveryService
-from ksp_control.domain.constellation import format_duration
+from ksp_control.domain.constellation import Orbit, format_duration
 from ksp_control.domain.contract_offers import OfferCleanup, OfferedContract, movable_probes
 from ksp_control.domain.ledger import owner_vessel
 from ksp_control.domain.recovery import RecoveryDecision, RecoveryPolicy
 from ksp_control.domain.rescue import (
     FREE_LAUNCH_INCLINATION,
+    LOWEST_PARKING,
+    MAX_RESCUES,
     TIMED_PHASING_GAP,
-    choose_rescue,
+    TRANSFER_INTERCEPT_WAIT,
+    RescueContract,
+    choose_rescues,
     estimate_rescue_time,
+    estimate_transfer_time,
     parking_altitude,
     phased_launch,
+    rescue_order,
     target_orbit_of,
 )
-from ksp_control.domain.satellite import KSC_LAUNCH_PAD, LaunchWindow, launch_window
+from ksp_control.domain.satellite import (
+    KSC_LAUNCH_PAD,
+    BodyRotation,
+    LaunchWindow,
+    launch_window,
+)
 from ksp_control.domain.tourism import (
     Boarding,
     ContractStatus,
@@ -168,6 +188,10 @@ class CampaignOptions:
             (to buy a technology, say); ``None``: never.
         rescue: The craft has a probe core: each flight may also rescue
             a kerbal stranded in low orbit, flying without a pilot.
+        max_rescues: Most rescues per flight, 1 or 2 (``MAX_RESCUES``).
+            A second one only goes when the tourists leave a passenger seat
+            empty; it may add hours to the flight (the wait for its
+            intercept), so it is off by default.
         discard_rescue_pods: Once a rescue contract is completed, remove
             the empty pod the kerbal was taken from (it would otherwise
             stay in orbit for good, cluttering the tracking station).
@@ -189,6 +213,7 @@ class CampaignOptions:
     alarm_margin: float | None = 3600.0
     target_science: float | None = None
     rescue: bool = False
+    max_rescues: int = 1
     discard_rescue_pods: bool = True
 
     @property
@@ -230,8 +255,7 @@ class FlightSummary:
             recovery.
         waiting: Tourists of the flown contracts left for later flights.
         mission: Suborbital hop or orbital flight.
-        rescued: The kerbal whose rescue contract the flight completed, if
-            any.
+        rescued: The kerbals whose rescue contracts the flight completed.
     """
 
     number: int
@@ -247,7 +271,7 @@ class FlightSummary:
     delivered: int = 0
     waiting: int = 0
     mission: Mission = Mission.SUBORBITAL
-    rescued: str | None = None
+    rescued: tuple[str, ...] = ()
 
     @property
     def net(self) -> float:
@@ -352,8 +376,8 @@ class TourismCampaign:
             designs: Where to record the craft of each renamed vessel, so
                 the economy monitor adds up the flights of one design.
             rescue_port: Port for the rescue contracts and pods, needed by
-                ``options.rescue``; the flight then also takes the rescue
-                plan as a fourth argument.
+                ``options.rescue``; a flight with rescues then also takes
+                their plans, in order, as a fourth argument.
             missions: Registry of the probes launched for satellite
                 contracts, the only vessels a contract may ask to move
                 (``options.decline_moves``); ``None`` counts as an empty
@@ -465,11 +489,14 @@ class TourismCampaign:
                 # Asked while offers were being declined: accept nothing.
                 return stop(StopReason.STOP_REQUESTED)
             plan = self._accept(plan)
-            rescue = self._prepare_rescue()
-            if plan.is_empty and rescue is None:
+            # The rescued kerbal takes the pilot's seat; a second one needs
+            # a passenger seat the tourists leave empty.
+            rescues = self._prepare_rescues(
+                min(options.max_rescues, MAX_RESCUES) if plan.seats_used < self._seats else 1)
+            if plan.is_empty and not rescues:
                 return stop(StopReason.NO_CONTRACTS)
 
-            flights.append(self._flight(len(flights) + 1, plan, rescue))
+            flights.append(self._flight(len(flights) + 1, plan, rescues))
 
     def alarm_in_the_way(self) -> GameAlarm | None:
         """The game alarm that keeps the next flight on the ground, if any.
@@ -484,25 +511,84 @@ class TourismCampaign:
 
     # ---------------------------------------------------------------- rescue
 
-    def _prepare_rescue(self) -> RescuePlan | None:
-        """Take on a rescue for the next flight, when one fits.
+    def _prepare_rescues(self, count: int) -> tuple[RescuePlan, ...]:
+        """Take on the rescues of the next flight, when they fit.
 
-        The accepted rescue comes first; without one, the best low-orbit
-        offer is accepted (its pod only appears then). The pod's orbit
-        gives the launch window, the parking orbit and the longest the
-        flight may take; a game alarm within that time postpones the
-        rescue to a later round, keeping the contract accepted.
+        Accepted rescues come first; offers fill the rest, and are accepted
+        (their pods only appear then). With two, they are put in the order
+        that costs the least delta-v. The first pod's orbit gives the
+        launch window, the parking orbit and the longest the flight may
+        take; the second adds the way from one pod to the other. Rescues
+        that a game alarm would interrupt are postponed to a later round,
+        the last one first, keeping their contracts accepted.
+
+        Args:
+            count: Most rescues wanted (``max_rescues`` when the tourists
+                leave a passenger seat empty, else one).
 
         Returns:
-            The plan, or ``None`` for a flight without a rescue.
+            The plans, in the order they are flown; empty for a flight
+            without rescues.
         """
         options = self._options
         port = self._rescue_port
         if not options.rescue or port is None or options.orbit_test:
-            return None
-        contract = choose_rescue(self._retry(port.read_rescue_contracts), options.body)
-        if contract is None:
-            return None
+            return ()
+        chosen = choose_rescues(self._retry(port.read_rescue_contracts), options.body, count)
+        found: list[tuple[RescueContract, str, Orbit]] = []
+        for contract in chosen:
+            located = self._take_on(contract)
+            if located is not None:
+                found.append((contract, *located))
+        if not found:
+            return ()
+        rotation = self._retry(lambda: port.body_rotation(options.body))
+        if len(found) > 1 and not rescue_order(found[0][2], found[1][2], rotation.radius):
+            found.reverse()
+        if len(found) > 1:
+            logger.info("Two rescues this flight: %s first, then %s (the cheaper order)",
+                        found[0][0].kerbal, found[1][0].kerbal)
+        plans = [self._first_rescue(*found[0], rotation)]
+        for contract, pod, target in found[1:]:
+            extra = estimate_transfer_time(found[0][2], target, TRANSFER_INTERCEPT_WAIT)
+            previous = plans[-1]
+            plans.append(RescuePlan(
+                contract.contract_id, contract.kerbal, pod, contract.reward - contract.advance,
+                previous.parking_altitude, None, previous.duration + extra,
+                max_intercept_wait=TRANSFER_INTERCEPT_WAIT,
+                lowest_radius=rotation.radius + LOWEST_PARKING))
+            logger.info("Then the rescue of %s from %s (%.0f x %.0f km): flight back in %s at "
+                        "the latest", contract.kerbal, pod,
+                        (target.periapsis_radius - rotation.radius) / 1000.0,
+                        (target.apoapsis_radius - rotation.radius) / 1000.0,
+                        format_duration(plans[-1].duration))
+        if options.alarm_margin is not None:
+            alarms = self._retry(self._game.read_alarms)
+            while plans:
+                alarm = alarm_in_the_way(alarms, plans[-1].duration)
+                if alarm is None:
+                    break
+                postponed = plans.pop()
+                logger.warning("Rescue of %s postponed: game alarm \"%s\" goes off in %s, "
+                               "before the flight would be back. It stays accepted for a later "
+                               "flight", postponed.kerbal, alarm.title,
+                               format_duration(alarm.seconds_away))
+            if not plans:
+                logger.warning("This flight carries the tourists only, with a pilot")
+        return tuple(plans)
+
+    def _take_on(self, contract: RescueContract) -> tuple[str, Orbit] | None:
+        """Accept a rescue if it is only offered, and find its pod.
+
+        Args:
+            contract: The rescue.
+
+        Returns:
+            The pod's name and orbit, or ``None`` when the game refused
+            the contract or the pod cannot be found.
+        """
+        port = self._rescue_port
+        assert port is not None
         if contract.status is ContractStatus.OFFERED:
             logger.info("Accepting the rescue of %s (%s funds)", contract.kerbal,
                         f"{contract.reward:,.0f}")
@@ -516,9 +602,28 @@ class TourismCampaign:
         pod = self._find_pod(contract.kerbal)
         target = None if pod is None else self._retry(lambda: port.vessel_orbit(pod))
         if pod is None or target is None:
-            logger.warning("No orbit found for %s: no rescue this flight", contract.kerbal)
+            logger.warning("No orbit found for %s: no rescue of them this flight",
+                           contract.kerbal)
             return None
-        rotation = self._retry(lambda: port.body_rotation(options.body))
+        return pod, target
+
+    def _first_rescue(self, contract: RescueContract, pod: str, target: Orbit,
+                      rotation: BodyRotation) -> RescuePlan:
+        """Plan the launch for the first rescue of a flight.
+
+        The pod's orbit gives the launch window (into its plane), or, for a
+        (nearly) equatorial pod, a launch timed for the intercept from a
+        parking orbit nearer the pod; and the longest the flight may take.
+
+        Args:
+            contract: The rescue.
+            pod: Name of its pod.
+            target: The pod's orbit.
+            rotation: The body's rotation now.
+
+        Returns:
+            The plan.
+        """
         radius = rotation.radius
         parking = parking_altitude(target.periapsis_radius - radius,
                                    target.apoapsis_radius - radius)
@@ -547,15 +652,6 @@ class TourismCampaign:
                     (target.periapsis_radius - radius) / 1000.0,
                     (target.apoapsis_radius - radius) / 1000.0, format_duration(wait), how,
                     parking / 1000.0, format_duration(duration))
-        if options.alarm_margin is not None:
-            alarm = alarm_in_the_way(self._retry(self._game.read_alarms), duration)
-            if alarm is not None:
-                logger.warning("Rescue of %s postponed: game alarm \"%s\" goes off in %s, "
-                               "before the flight would be back. This flight carries the "
-                               "tourists only, with a pilot; the rescue stays accepted",
-                               contract.kerbal, alarm.title,
-                               format_duration(alarm.seconds_away))
-                return None
         return RescuePlan(contract.contract_id, contract.kerbal, pod,
                           contract.reward - contract.advance, parking, window, duration,
                           planned_wait)
@@ -746,14 +842,14 @@ class TourismCampaign:
         return accepted
 
     def _flight(self, number: int, plan: PassengerPlan,
-                rescue: RescuePlan | None = None) -> FlightSummary:
+                rescues: tuple[RescuePlan, ...] = ()) -> FlightSummary:
         """Crew, launch, fly and recover one flight.
 
         Args:
             number: Flight number, from 1.
             plan: Contracts to fly, all already accepted.
-            rescue: A kerbal to pick up on the way (the flight then goes
-                without a pilot), or ``None``.
+            rescues: Kerbals to pick up on the way, in order (the flight
+                then goes without a pilot); empty for none.
 
         Returns:
             What happened.
@@ -763,7 +859,7 @@ class TourismCampaign:
                 reach space or a tourist's itinerary was not completed.
         """
         options = self._options
-        if rescue is None:
+        if not rescues:
             pilot = choose_pilot(self._game.roster(), number - 1, options.pilots)
             if pilot is None:
                 raise CampaignError("no pilot is available at the space center")
@@ -774,11 +870,11 @@ class TourismCampaign:
             pilot, crew_pilot = PROBE_CORE, []
         # plan_passengers only boards tourists matched to the roster.
         tourists = [t.kerbal for t in plan.tourists if t.kerbal]
-        mission = Mission.ORBITAL if options.orbit_test or rescue else plan.mission
+        mission = Mission.ORBITAL if options.orbit_test or rescues else plan.mission
         logger.info("Flight %d (%s%s): pilot %s, tourists %s%s", number, mission.label,
                     ", orbit test" if options.orbit_test else "", pilot,
                     ", ".join(tourists) or "none",
-                    f", rescuing {rescue.kerbal}" if rescue else "")
+                    f", rescuing {' and '.join(r.kerbal for r in rescues)}" if rescues else "")
         for boarding in plan.boardings:
             if boarding.left_behind:
                 logger.info("  Waiting for a later flight: %s",
@@ -789,22 +885,29 @@ class TourismCampaign:
         if self._designs is not None and vessel != options.craft:
             self._designs.record(vessel, options.craft)
         launch_cost = funds_before - self._retry(self._game.funds)
-        plan = self._check_crew(plan)
-        if not options.orbit_test and rescue is None:
+        plan, free_seats = self._check_crew(plan)
+        if len(rescues) > free_seats:
+            # Fewer free seats than planned (the craft's real seats are
+            # only known on the pad): the last rescues wait.
+            logger.warning("Only %d free seat(s) on board: the rescue of %s waits for a later "
+                           "flight", free_seats,
+                           " and ".join(r.kerbal for r in rescues[free_seats:]))
+            rescues = rescues[:free_seats]
+        if not options.orbit_test and not rescues:
             mission = plan.mission
         helps = any(hop_helps(t, options.body) for t in plan.tourists)
         try:
-            if rescue is None:
+            if not rescues:
                 report = self._fly(mission, lambda: self._orbit_counted(plan), helps)
             else:
-                report = self._fly(mission, lambda: self._orbit_counted(plan), helps, rescue)
+                report = self._fly(mission, lambda: self._orbit_counted(plan), helps, rescues)
         except NoControlError as error:
             # Still on the pad: recovering it there refunds the launch.
             self._recover(vessel)
             raise CampaignError(
                 f"{error}. The vessel was recovered from the launch pad (full refund)"
                 + ("; does the craft have a probe core? Without one, run without --rescue"
-                   if rescue else "")
+                   if rescues else "")
             ) from error
         except NotEnoughDeltaVError as error:
             # Still on the pad, nothing burnt: recovering it there refunds
@@ -832,10 +935,9 @@ class TourismCampaign:
             if statuses[contract.contract_id] is ContractStatus.COMPLETED:
                 rewards += contract.bonus
                 completed += 1
-        rescued = self._rescue_outcome(rescue, report)
-        if rescued is not None:
-            rewards += rescue.reward
-            completed += 1
+        rescued = tuple(r.kerbal for r in rescues if self._rescue_outcome(r, report))
+        rewards += sum(r.reward for r in rescues if r.kerbal in rescued)
+        completed += len(rescued)
         funds = self._retry(self._game.funds)
         summary = FlightSummary(
             number, pilot, tuple(c.describe() for c in plan.contracts), report,
@@ -879,37 +981,35 @@ class TourismCampaign:
             )
         return summary
 
-    def _rescue_outcome(self, rescue: RescuePlan | None, report: FlightReport) -> str | None:
-        """Tell whether the flight completed its rescue contract.
+    def _rescue_outcome(self, rescue: RescuePlan, report: FlightReport) -> bool:
+        """Tell whether the flight completed one of its rescue contracts.
 
         KSP completes it a moment after the rescued kerbal is recovered.
 
         Args:
-            rescue: The flight's rescue, if any.
+            rescue: One of the flight's rescues.
             report: How the flight went.
 
         Returns:
-            The rescued kerbal's name, or ``None``.
+            True when the contract is completed.
         """
-        if rescue is None:
-            return None
-        if not report.rescued:
+        if rescue.kerbal not in report.rescued:
             logger.warning("%s was not picked up: the rescue stays accepted for another flight",
                            rescue.kerbal)
-            return None
+            return False
         for _ in range(15):
             status = self._retry(lambda: self._game.contract_status(rescue.contract_id))
             if status is ContractStatus.COMPLETED:
                 logger.info("Rescue of %s completed", rescue.kerbal)
                 if self._options.discard_rescue_pods:
                     self._discard_pod(rescue)
-                return rescue.kerbal
+                return True
             if status is not ContractStatus.ACTIVE:
                 break
             self._sleep(1.0)
         logger.warning("%s came home, but the rescue contract is not completed (%s); check it "
                        "in Mission Control", rescue.kerbal, status.value)
-        return None
+        return False
 
     def _discard_pod(self, rescue: RescuePlan) -> None:
         """Remove the empty pod of a completed rescue from the game.
@@ -933,7 +1033,7 @@ class TourismCampaign:
                            "it by hand in the tracking station if you wish", rescue.vessel,
                            rescue.kerbal, outcome.value)
 
-    def _check_crew(self, plan: PassengerPlan) -> PassengerPlan:
+    def _check_crew(self, plan: PassengerPlan) -> tuple[PassengerPlan, int]:
         """Learn the craft's seats on the pad and see who really boarded.
 
         The craft is only known once it is on the pad: its crew capacity,
@@ -946,9 +1046,11 @@ class TourismCampaign:
             plan: The tourists meant to fly.
 
         Returns:
-            The plan reduced to the tourists actually on board.
+            The plan reduced to the tourists actually on board, and the
+            seats left free (for rescued kerbals).
         """
         capacity, aboard = self._retry(self._game.read_crew)
+        free_seats = max(0, capacity - len(aboard))
         seats = max(0, capacity - 1)
         if seats != self._seats:
             logger.info("%s has %d passenger seat(s) (%d in all, pilot included): the next "
@@ -957,7 +1059,7 @@ class TourismCampaign:
         on_board = set(aboard)
         missing = [t for t in plan.tourists if t.kerbal not in on_board]
         if not missing:
-            return plan
+            return plan, free_seats
         logger.warning("No seat for %s: they wait for the next flight",
                        ", ".join(t.kerbal or t.itinerary for t in missing))
 
@@ -971,7 +1073,7 @@ class TourismCampaign:
         missions = [tourist_mission(t, self._options.body) for b in (*carry, *accept)
                     for t in b.tourists]
         mission = max((m for m in missions if m is not None), default=Mission.SUBORBITAL)
-        return PassengerPlan(carry=carry, accept=accept, mission=mission)
+        return PassengerPlan(carry=carry, accept=accept, mission=mission), free_seats
 
     def _orbit_counted(self, plan: PassengerPlan) -> bool:
         """Tell whether the game counts the orbit for every tourist on board.

@@ -58,13 +58,16 @@ three steps between the ascent and the space phase:
   tried: the capsule fell in far too steeply and crashed.) Short of fuel,
   the single deorbit burn is flown.
 
-A flight that also rescues a stranded kerbal (``RescuePlan``, flown
+A flight that also rescues stranded kerbals (``RescuePlan``, flown
 without a pilot by the craft's probe core) first waits on the pad for the
-launch window of the pod's plane, with a countdown, climbs on that
+launch window of the first pod's plane, with a countdown, climbs on that
 heading to the plan's parking orbit and, once in orbit, has
-``RescueOperation`` pick the kerbal up before the tourists' orbit is
-counted and the craft comes home. A rescue given up leaves the flight to
-go on as a plain orbital one.
+``RescueOperation`` pick the kerbals up, one pod after the other, before
+the tourists' orbit is counted and the craft comes home. Between two
+rescues the kerbal just picked up moves to a passenger cabin, leaving the
+command pod's seat (by its hatch) for the next one. A rescue given up
+does not stop the next one; with none left the flight goes on as a plain
+orbital one.
 
 With a ``ScienceCollector`` (``science_port``), the flight also gathers
 the science within reach at its calm moments: on the launch pad before the
@@ -92,12 +95,17 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
 from ksp_control.application.countdown import count_down
-from ksp_control.application.ports import RescuePort, SciencePort, TourismGamePort
+from ksp_control.application.ports import (
+    GameUnavailableError,
+    RescuePort,
+    SciencePort,
+    TourismGamePort,
+)
 from ksp_control.application.rescue_operation import RescueOperation, RescuePlan
 from ksp_control.application.science_collection import Moment, ScienceCollector
 from ksp_control.domain.satellite import PlannedBurn
@@ -241,8 +249,10 @@ class FlightReport:
         ascent_heat: Highest temperature of any part during the ascent, as
             a fraction of what it withstands.
         reentry_heat: The same during the reentry and the descent.
-        rescued: For a flight with a rescue, whether the kerbal came
-            aboard; ``None`` when no rescue was flown.
+        rescued: Kerbals of the flight's rescues who came aboard, in the
+            order they were picked up.
+        given_up: Kerbals of the flight's rescues who were not picked up
+            (the rendezvous was given up).
         science: Results gathered on the way, to be paid on recovery.
         left_out: Kerbals of the flight left outside the vessel (landed
             on foot or under their own parachute), to be recovered with it.
@@ -258,7 +268,8 @@ class FlightReport:
     orbit_delta_v_needed: float | None = None
     ascent_heat: float = 0.0
     reentry_heat: float = 0.0
-    rescued: bool | None = None
+    rescued: tuple[str, ...] = ()
+    given_up: tuple[str, ...] = ()
     science: tuple[ScienceResult, ...] = ()
     left_out: tuple[str, ...] = ()
 
@@ -320,9 +331,10 @@ class TourismFlightDirector:
         self._science = (None if science_port is None else ScienceCollector(
             science_port, min_science, sleep, clock,
             bring_aboard=None if self._rescuer is None else self._rescuer.bring_aboard))
-        # Set at the start of each flight that takes on a rescue.
-        self._rescue: RescuePlan | None = None
-        self._rescued: bool | None = None
+        # Set at the start of each flight that takes on rescues.
+        self._rescues: tuple[RescuePlan, ...] = ()
+        self._rescued: list[str] = []
+        self._given_up: list[str] = []
         self._game = game
         self._profile = profile
         self._interval = interval
@@ -338,7 +350,7 @@ class TourismFlightDirector:
 
     def fly(self, mission: Mission = Mission.SUBORBITAL,
             orbit_visited: Callable[[], bool] | None = None,
-            hop_helps: bool = True, rescue: RescuePlan | None = None) -> FlightReport:
+            hop_helps: bool = True, rescues: Sequence[RescuePlan] = ()) -> FlightReport:
         """Fly the mission.
 
         Args:
@@ -349,8 +361,8 @@ class TourismFlightDirector:
             hop_helps: For an orbital flight, whether a suborbital hop
                 would still reach a destination of someone on board; used
                 when the vessel has too little delta-v for an orbit.
-            rescue: A kerbal to pick up in orbit (needs ``rescue_port``);
-                ``None``: none.
+            rescues: Kerbals to pick up in orbit, in this order (needs
+                ``rescue_port``); the launch is for the first one's pod.
 
         Returns:
             The report, once the vessel rests on the ground or the sea.
@@ -400,24 +412,25 @@ class TourismFlightDirector:
             orbital = False
             orbit_delta_v_needed = profile.orbit_delta_v
         # A rescue needs an orbit and the port to fly it.
-        self._rescue = rescue if orbital and self._rescuer is not None else None
-        self._rescued = None
-        if rescue is not None and self._rescue is None:
+        self._rescues = tuple(rescues) if orbital and self._rescuer is not None else ()
+        self._rescued, self._given_up = [], []
+        if rescues and not self._rescues:
             logger.warning("No orbit this flight: the rescue of %s waits for another one",
-                           rescue.kerbal)
+                           " and ".join(r.kerbal for r in rescues))
+        first = self._rescues[0] if self._rescues else None
         if self._science is not None:
             self._science.start_flight(t.vessel)
             self._collect_science(Moment.PAD)
         heading = profile.heading
-        if self._rescue is not None and self._rescue.window is not None:
+        if first is not None and first.window is not None:
             # Into the pod's plane: wait for the pad to pass under it.
-            heading = self._rescue.window.heading
-            count_down(self._rescue_port, self._rescue.window.ut, t.vessel, profile.warp,
+            heading = first.window.heading
+            count_down(self._rescue_port, first.window.ut, t.vessel, profile.warp,
                        self._sleep, self._interval, self._on_countdown)
             self._deadline = self._clock() + self._timeout
         # The orbital ascent turns all the way to horizontal.
         if orbital:
-            target_apoapsis = (self._rescue.parking_altitude if self._rescue is not None
+            target_apoapsis = (first.parking_altitude if first is not None
                                else profile.orbit_apoapsis)
             final_pitch = 0.0
         else:
@@ -647,7 +660,7 @@ class TourismFlightDirector:
                             reached_orbit=reached_orbit, delta_v_launch=delta_v_launch,
                             delta_v_orbit=delta_v_orbit, orbit_delta_v_needed=orbit_delta_v_needed,
                             ascent_heat=ascent_heat, reentry_heat=reentry_heat,
-                            rescued=self._rescued,
+                            rescued=tuple(self._rescued), given_up=tuple(self._given_up),
                             science=() if self._science is None else self._science.results,
                             left_out=() if self._science is None else self._science.left_out)
 
@@ -723,15 +736,12 @@ class TourismFlightDirector:
         # for an hour before the next one (seen in game: a materials study
         # in reach all through the rendezvous).
         self._collect_science(Moment.SPACE)
-        if self._rescue is not None and self._rescuer is not None:
-            # What the rescue may spend: beyond the way home (from a little
-            # higher, where the pod is) and the reserve.
-            spare = left.delta_v - deorbit - profile.delta_v_reserve - RESCUE_DEORBIT_MARGIN
+        if self._rescues:
             # The rendezvous may wait hours of game time, and a boarding by
             # hand as long as the player needs: no flight time limit then.
             self._deadline = math.inf
             try:
-                self._rescued = self._rescuer.pick_up(self._rescue, self._vessel, spare)
+                self._pick_up_all(t, deorbit)
             finally:
                 self._deadline = self._clock() + self._timeout
             left = self._game.read_propulsion()
@@ -887,6 +897,43 @@ class TourismFlightDirector:
         # An EVA, or the player boarding a kerbal by hand, is no reason
         # to give the flight up.
         self._deadline += self._clock() - started
+
+    def _pick_up_all(self, t: FlightTelemetry, deorbit: float) -> None:
+        """Rescue the flight's kerbals, one pod after the other.
+
+        Each rescue may spend what is left beyond the way home and the
+        reserve. The way home is the deorbit burn from the parking orbit,
+        or from the pod's apoapsis when that costs more (the craft ends up
+        where the pod is), plus a margin. A rescue given up does not stop
+        the next one: it may still be within reach (its own delta-v check
+        comes before any burn). Before another rescue, the kerbal just
+        picked up moves to a passenger cabin.
+
+        Args:
+            t: Telemetry in the parking orbit (for the body's figures).
+            deorbit: Delta-v of the deorbit burn from the parking orbit,
+                in m/s.
+        """
+        assert self._rescuer is not None and self._rescue_port is not None
+        profile = self._profile
+        for number, plan in enumerate(self._rescues):
+            try:
+                pod = self._rescue_port.vessel_orbit(plan.vessel)
+            except GameUnavailableError:
+                pod = None  # the rendezvous reads it again, and gives up without it
+            home = deorbit
+            if pod is not None:
+                home = max(deorbit, abs(apsis_burn_dv(
+                    t.mu, pod.apoapsis_radius, pod.semi_major_axis,
+                    t.body_radius + profile.deorbit_periapsis)))
+            spare = (self._game.read_propulsion().delta_v - home - profile.delta_v_reserve
+                     - RESCUE_DEORBIT_MARGIN)
+            if self._rescuer.pick_up(plan, self._vessel, spare):
+                self._rescued.append(plan.kerbal)
+                if number + 1 < len(self._rescues):
+                    self._rescuer.move_to_cabin(plan.kerbal, self._vessel)
+            else:
+                self._given_up.append(plan.kerbal)
 
     def _execute_planned(self, burn: PlannedBurn) -> None:
         """Execute a burn with all three components (for the rescue).

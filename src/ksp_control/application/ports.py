@@ -1349,6 +1349,23 @@ class RescuePort(ABC):
         """
 
     @abstractmethod
+    def move_to_cabin(self, vessel: str, kerbal: str) -> str | None:
+        """Move a crew member into a part that is not a command pod.
+
+        Used between two rescues of one flight: the first kerbal rescued
+        leaves the command pod's seat (by a hatch) for the second.
+
+        Args:
+            vessel: The vessel (loaded).
+            kerbal: Full name of a crew member on board.
+
+        Returns:
+            The title of the part the kerbal is now in (also when they
+            already were in such a part), or ``None`` when no such part
+            has a free seat or the kerbal is not on board.
+        """
+
+    @abstractmethod
     def set_rcs(self, on: bool) -> None:
         """Switch the RCS of the active vessel on or off.
 

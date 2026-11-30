@@ -469,6 +469,10 @@ flight may also bring home a kerbal stranded in orbit ("Rescata a Samlin
 de la órbita de Kerbin"): the rescue already accepted, or else the best
 paid offer whose synopsis says the kerbal is in a low orbit ("órbita baja
 de Kerbin"), which is accepted. One rescue per flight; the others wait.
+With `--max-rescues 2`, a flight whose tourists leave a passenger seat
+empty takes on **two** (never more, however many seats are empty):
+accepted rescues first, then the best paid offers. It is off by default:
+the second rescue may add hours of game time to the flight.
 
 The pod only appears once the contract is accepted. From its orbit come
 the launch time, the parking orbit (below the pod, or above it when it is
@@ -495,6 +499,18 @@ in and board, and the usual hour of a tourist flight. When a game
 alarm goes off within that time, this flight carries the tourists only,
 with a pilot, and the rescue stays accepted for the next one.
 
+With two rescues (`--max-rescues 2`), the launch goes for one pod and the craft then flies
+from that pod's orbit to the other. The pod reached first is the one that
+makes the whole route cheaper in delta-v: the climb to its parking orbit
+(nearer it for an equatorial pod, see above), the rendezvous, the plane
+change between the two pods (cheaper done in the higher, slower orbit),
+the transfer and the deorbit from the last pod. The second rescue adds to
+the worst case two laps of the first pod's orbit, up to 6 hours of wait
+for the intercept, the transfer and half an hour to board; when an alarm
+leaves room for the first rescue only, the second waits, accepted, for a
+later flight. Should the craft on the pad have fewer free seats than
+planned (its seats are only read there), the second rescue waits too.
+
 A rescue flight goes **without a pilot**: the probe core commands it and
 the pilot's seat is left for the rescued kerbal. It also flies when there
 are no tourists. Without a rescue, flights take a pilot as usual, whatever
@@ -520,8 +536,18 @@ the craft. The flight:
    if that fails too, a message asks you to bring the kerbal aboard by
    hand (jetpack: R; move: WASD, Shift/Ctrl; board: F at the hatch), and
    the script waits until you have;
-5. goes on as a tourist orbital flight: the tourists' orbit, the deorbit,
-   the landing and the recovery, which completes the rescue contract.
+5. with a second rescue (`--max-rescues 2`), moves the kerbal just picked up from the command
+   pod to a passenger cabin (leaving the seat by the hatch free) and flies
+   on to the other pod: the plane change at the node, then the intercept.
+   Rescue pods in low orbit sit at similar heights, so from one the other
+   may take days to come round to the right place; when the intercept is
+   more than 6 hours away, the craft first moves to a circular **phasing
+   orbit**, above or below, the one that brings it within 6 hours for the
+   least delta-v (between pods at 80 and 88 km: 44 m/s on average, 100
+   at the worst). Then the velocity match, the close-in and the EVA as
+   for the first pod. A rescue given up does not stop the other one;
+6. goes on as a tourist orbital flight: the tourists' orbit, the deorbit,
+   the landing and the recovery, which completes the rescue contracts.
 
 A rendezvous that cannot be flown (not enough delta-v, no intercept, a
 miss wider than 20 km, an approach taking too long) is given up: the
@@ -533,7 +559,8 @@ name leads to exactly one empty vessel; otherwise the script says so and
 leaves it to you. The rescued kerbal joins your roster. First
 real rescue (Samlin, 80 km pod): the timed launch, the rendezvous and the
 hold near the pod worked; the EVA needed help, which led to the changes
-above, not yet flown again.
+above, not yet flown again. Two rescues in one flight have not been flown
+yet.
 
 ### Gathering science on the way
 

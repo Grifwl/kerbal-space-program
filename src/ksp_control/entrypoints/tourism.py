@@ -36,6 +36,11 @@ Examples:
     orbit, one per flight (flown without a pilot)::
 
         ksp-tourism --craft "Passatgers v1.4" --funds-target 2000000 --rescue
+
+    Or two per flight when the tourists leave a passenger seat empty (it
+    may add hours of game time to the flight)::
+
+        ksp-tourism --craft "Passatgers v1.4" --funds-target 2000000 --rescue --max-rescues 2
 """
 
 from __future__ import annotations
@@ -63,7 +68,7 @@ from ksp_control.application.tourism_campaign import (
 )
 from ksp_control.application.vessel_recovery import VesselRecoveryService
 from ksp_control.domain.contract_offers import PART_TEST_TYPE
-from ksp_control.domain.rescue import choose_rescue
+from ksp_control.domain.rescue import MAX_RESCUES, choose_rescues
 from ksp_control.domain.tourism import (
     FlightProfile,
     Mission,
@@ -129,6 +134,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "pending), flying without a pilot; the flight then waits for a "
                              "launch window into the pod's plane, with a countdown. A game "
                              "alarm within the rescue flight's time postpones the rescue.")
+    parser.add_argument("--max-rescues", type=int, choices=range(1, MAX_RESCUES + 1),
+                        default=1,
+                        help="With --rescue: most rescues per flight (default: 1). With 2, when "
+                             "the tourists leave a passenger seat empty, the flight rescues "
+                             "two, in the order that costs the least delta-v; the first moves "
+                             "to a passenger cabin before the second is picked up. Reaching "
+                             "the second pod may need a phasing orbit and up to 6 hours of "
+                             "wait (game time); an alarm in the way postpones the second "
+                             "rescue first.")
     parser.add_argument("--keep-rescue-pods", action="store_true",
                         help="Leave the empty pod of a completed rescue in orbit (by default "
                              "it is discarded, as the tracking station's terminate does).")
@@ -231,6 +245,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--min-throttle must be between 0 and 1")
     if args.seats is not None and args.seats < 1:
         parser.error("--seats must be at least 1")
+    if args.max_rescues > 1 and not args.rescue:
+        parser.error("--max-rescues needs --rescue")
     if args.rescue and (args.suborbital_only or args.orbit_test):
         parser.error("--rescue needs orbital flights: not with --suborbital-only or --orbit-test")
     return args
@@ -248,9 +264,9 @@ def format_summary(summary: FlightSummary) -> str:
     report = summary.report
     waiting = f", {summary.waiting} waiting for a later flight" if summary.waiting else ""
     if summary.rescued:
-        waiting += f", {summary.rescued} rescued"
-    elif report.rescued is False:
-        waiting += ", rescue given up"
+        waiting += f", {' and '.join(summary.rescued)} rescued"
+    if report.given_up:
+        waiting += f", rescue of {' and '.join(report.given_up)} given up"
     orbit = ""
     if summary.mission is Mission.ORBITAL:
         where = "in orbit" if report.reached_orbit else "above the atmosphere"
@@ -336,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         vessel_prefix=None if args.keep_craft_name else args.vessel_prefix,
         alarm_margin=args.alarm_margin * 60.0 if args.alarm_margin > 0 else None,
         rescue=args.rescue,
+        max_rescues=args.max_rescues,
         discard_rescue_pods=not args.keep_rescue_pods,
     )
     campaign = TourismCampaign(game, director.fly, recovery, options, person_name=person_names(),
@@ -446,17 +463,23 @@ def _dry_run(game: KrpcTourismGame, campaign: TourismCampaign, options: Campaign
               "stop before launching")
     if options.rescue:
         rescues = game.read_rescue_contracts()
-        chosen = choose_rescue(rescues, options.body)
+        # A second rescue takes a passenger seat the tourists leave empty.
+        count = (options.max_rescues if campaign.next_plan().seats_used < campaign.seats
+                 else 1)
+        chosen = choose_rescues(rescues, options.body, count)
         print(f"Rescue contracts: {len(rescues)}")
         for rescue in rescues:
-            mark = "  <- next flight" if rescue is chosen else ""
+            mark = "  <- next flight" if rescue in chosen else ""
             where = "low orbit" if rescue.low_orbit else "not a low orbit (left aside)"
             print(f"  [{rescue.status.value}] {rescue.kerbal} ({where}) - "
                   f"{rescue.reward:,.0f} funds{mark}")
-        if chosen is not None:
+        if chosen:
             print("  The pod only appears once the contract is accepted: its launch window "
                   "and the alarm check come then. If the rescue goes ahead the flight has no "
                   "pilot (the probe core flies it)")
+        if len(chosen) > 1:
+            print("  Two rescues: the order (the cheaper in delta-v) is chosen once both pods "
+                  "are known")
     plan = campaign.next_plan()
     if plan.is_empty:
         print("Next flight: nothing to fly.")
