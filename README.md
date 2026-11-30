@@ -833,6 +833,13 @@ it again from the real orbit):
   takes nothing from you: it warns on screen and in the log every 30 s
   until you switch to the probe or go to the space center.
 
+Before every wait, and once the last burn is done, the probe is turned so
+the sun shines on its sides: time warp freezes its attitude, and a probe
+left pointing at its last burn with the sun on its roof drains its battery
+(it happened over a 13 h wait). The log then shows what the solar panels
+make and the battery; panels that make nothing (in the planet's shadow,
+say) get a warning on screen too, to check before a long warp.
+
 `--no-wait` stops instead once the nodes and alarms are set, for you to
 execute them (by hand or with MechJeb's "execute next node"). With an
 80 km parking orbit the first burns usually come within the hour; the last
@@ -851,7 +858,8 @@ plane and recorded for no other contract; that is only trusted for orbits
 inclined 2 degrees or more, as near the equator every probe would match. It switches to the probe, works out from its orbit what is left
 (plane change, apoapsis, periapsis) and plans it from there. Once both
 apsides are up, small trim burns at the apsides bring them within 1% of
-the contract's (a few m/s). `--dry-run` says when it would resume.
+the contract's (a few m/s). A nudge of a few m/s never goes before a big
+apsis burn, though: on a high orbit it would cost a whole lap of waiting. `--dry-run` says when it would resume.
 
 **Moving a probe.** With no contract under way, offers to move a vessel
 already in space ("Posiciona Sonda Jennifer Pena en una órbita

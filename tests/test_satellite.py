@@ -21,6 +21,8 @@ from ksp_control.domain.constellation import Orbit, orbit_from_state
 from ksp_control.domain.model import GameScene
 from ksp_control.domain.satellite import (
     PLANE_CHANGE,
+    SolarState,
+    sideways_to_sun,
     RAILS_WARP_RATES,
     RAISE_APOAPSIS,
     RAISE_PERIAPSIS,
@@ -411,6 +413,8 @@ class FakeGame(SatelliteGamePort):
     def node_remaining_dv(self): raise NotImplementedError
     def aim_at_node(self): raise NotImplementedError
     def pointing_error(self): raise NotImplementedError
+    def read_solar(self): raise NotImplementedError
+    def point_along(self, direction): raise NotImplementedError
     def close(self) -> None: pass
 
 
@@ -427,6 +431,13 @@ class FakeDirector:
         self.burns: list[PlannedBurn] = []
         # The universal times waited for off the pad, and the time then.
         self.off_pad: list[tuple[float, float]] = []
+        # Game time of each turn towards the sun, and what the panels make.
+        self.sun_turns: list[float] = []
+        self.solar: SolarState | None = None
+
+    def face_the_sun(self) -> SolarState | None:
+        self.sun_turns.append(self.game.now)
+        return self.solar
 
     def wait_off_the_pad(self, launch_ut: float, cancelled=None) -> None:
         self.game.now = max(self.game.now, launch_ut - 300.0)
@@ -670,6 +681,40 @@ def test_a_stop_request_while_waiting_leaves_the_nodes_and_alarms():
     assert len(game.set_alarms) == len(result.scheduled)
 
 
+def test_the_probe_faces_the_sun_before_waiting_and_when_done():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)])
+    run, director = mission(game)
+    director.solar = SolarState(4, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 2.4, 150.0, 200.0)
+    result = run.run()
+    # Once before each wait for an alarm, and once more after the last burn.
+    assert len(director.sun_turns) >= 2 and result.scheduled == ()
+    assert director.sun_turns[-1] >= director.burns[-1].ut
+
+
+def test_panels_in_the_dark_warn_the_player(caplog):
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)])
+    run, director = mission(game, wait=False)
+    director.solar = SolarState(4, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), 0.0, 12.0, 200.0)
+    run.run()
+    assert "make nothing" in caplog.text and "12/200 EC" in caplog.text
+    assert any("make nothing" in n.text for n in game.notices)
+
+
+def test_no_sun_turn_while_the_player_flies_another_vessel():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)])
+    run, director = mission(game, wait=False)
+    original = director.execute
+
+    def execute(burn, stop=None):
+        original(burn, stop)
+        if burn.label == RAISE_APOAPSIS:
+            game.active = "Some other rocket"
+
+    director.execute = execute
+    run.run()
+    assert director.sun_turns == []
+
+
 def test_a_long_threshold_executes_every_burn():
     game = FakeGame([contract("c1", ContractStatus.ACTIVE, 1)])
     result = mission(game, alarm_threshold=86_400.0)[0].run()
@@ -826,6 +871,9 @@ class BurnSim(SatelliteGamePort):
         self.factors: list[int] = []
         self.panel: list[str | None] = []
         self.rcs: list[bool] = []
+        self.roof = (0.0, 1.0, 0.0)
+        self.aims: list[tuple[float, float, float]] = []
+        self.released = 0
 
     def advance(self, dt: float) -> None:
         if self.node is not None and self.throttle > 0:
@@ -860,7 +908,18 @@ class BurnSim(SatelliteGamePort):
     def warp_to(self, ut: float) -> None: self.warped_to.append(ut); self.now = ut
     def stage(self) -> None: self.stages += 1
     def ut(self) -> float: return self.now
-    def release_controls(self) -> None: self.throttle = 0.0
+    def release_controls(self) -> None:
+        self.throttle = 0.0
+        self.released += 1
+
+    def read_solar(self) -> SolarState:
+        # Four panels round the long axis; the sun along +y.
+        sideways = math.sqrt(max(0.0, 1.0 - self.roof[1] ** 2))
+        return SolarState(4, self.roof, (0.0, 1.0, 0.0), 2.0 * sideways, 50.0, 200.0)
+
+    def point_along(self, direction) -> None:
+        self.aims.append(direction)
+        self.roof = direction  # the autopilot gets there at once
 
     def funds(self): raise NotImplementedError
     def read_satellite_contracts(self): raise NotImplementedError
@@ -909,6 +968,34 @@ def test_a_node_burn_warps_close_and_stops_on_the_node():
     assert sim.stages == 0
     # The RCS is switched off before turning, and never on again.
     assert sim.rcs == [False]
+
+
+def test_the_sun_on_the_roof_turns_the_probe_sideways():
+    sim = BurnSim()          # roof along +y, the sun along +y: panels in the dark
+    clock = {"t": 0.0}
+
+    def sleep(seconds: float) -> None:
+        clock["t"] += seconds
+        sim.advance(seconds)
+
+    director = SatelliteFlightDirector(sim, FlightProfile(), sleep=sleep, clock=lambda: clock["t"])
+    state = director.face_the_sun()
+    (aim,), = [sim.aims]
+    assert abs(aim[1]) < 1e-9 and math.hypot(*aim) == pytest.approx(1.0)
+    assert sim.rcs == [False] and sim.released == 1
+    assert state.power == pytest.approx(2.0)
+    # Already sideways: left alone.
+    assert director.face_the_sun().power == pytest.approx(2.0) and len(sim.aims) == 1
+
+
+def test_sideways_to_sun_takes_the_smallest_turn():
+    sun = (0.0, 0.0, 1.0)
+    assert sideways_to_sun((1.0, 0.0, 0.0), sun) is None
+    assert sideways_to_sun((math.cos(0.4), 0.0, math.sin(0.4)), sun) is None  # 23° off
+    tilted = sideways_to_sun((0.6, 0.0, 0.8), sun)
+    assert tilted == pytest.approx((1.0, 0.0, 0.0))
+    straight = sideways_to_sun((0.0, 0.0, -1.0), sun)
+    assert straight[2] == pytest.approx(0.0) and math.hypot(*straight) == pytest.approx(1.0)
 
 
 def test_the_last_engine_is_never_staged_away():

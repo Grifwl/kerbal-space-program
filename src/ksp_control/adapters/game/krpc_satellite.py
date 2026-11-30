@@ -47,7 +47,7 @@ from ksp_control.adapters.game.krpc_tourism import (
 from ksp_control.adapters.game.satellite_text import moved_vessel, parse_orbit_text
 from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.domain.constellation import Orbit
-from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, SatelliteContract
+from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, SatelliteContract, SolarState
 from ksp_control.domain.tourism import ContractStatus
 
 logger = logging.getLogger(__name__)
@@ -203,6 +203,48 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
             return done
 
         return int(self._call(act))
+
+    def read_solar(self) -> SolarState | None:
+        """Read the solar panels, the vessel's axis and the sun's direction.
+
+        The directions are in the non-rotating frame of the body orbited,
+        the one ``point_along`` aims in. ``Vessel.direction`` is the roof
+        (+y of the vessel's frame); fixed panels count too (KSP gives them
+        the same module as the deployable ones).
+
+        Returns:
+            The state, or ``None`` when the vessel has no solar panels.
+        """
+        def read(conn: Any) -> SolarState | None:
+            space_center = conn.space_center
+            vessel = space_center.active_vessel
+            panels = list(vessel.parts.solar_panels)
+            if not panels:
+                return None
+            frame = vessel.orbit.body.non_rotating_reference_frame
+            here = vessel.position(frame)
+            there = space_center.bodies["Sun"].position(frame)
+            power = 0.0
+            for panel in panels:
+                try:
+                    power += float(panel.energy_flow)
+                except RECOVERABLE_ERRORS as error:
+                    # A broken panel makes nothing; the others still count.
+                    if is_connection_problem(error):
+                        raise
+            resources = vessel.resources
+            sun = tuple(float(b - a) for a, b in zip(here, there))
+            distance = math.sqrt(sum(c * c for c in sun))
+            return SolarState(
+                panels=len(panels),
+                roof=tuple(float(c) for c in vessel.direction(frame)),
+                sun=tuple(c / distance for c in sun),
+                power=power,
+                charge=float(resources.amount("ElectricCharge")),
+                capacity=float(resources.max("ElectricCharge")),
+            )
+
+        return self._call(read)
 
     # ------------------------------------------------------------- orbital
 

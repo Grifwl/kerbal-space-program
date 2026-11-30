@@ -47,7 +47,7 @@ from collections.abc import Callable
 from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.application.countdown import LaunchCancelled as CountdownCancelled
 from ksp_control.application.countdown import count_down, wait_off_the_pad
-from ksp_control.domain.satellite import PlannedBurn
+from ksp_control.domain.satellite import PlannedBurn, SolarState, sideways_to_sun
 from ksp_control.domain.tourism import (
     FlightProfile,
     FlightTelemetry,
@@ -71,6 +71,9 @@ ALIGNED_DEGREES = 5.0
 NODE_TOLERANCE = 0.2
 # A periapsis top-up stops this far above the atmosphere, in metres.
 PERIAPSIS_MARGIN = 1_000.0
+# Real seconds the solar panels are given to report their output after a
+# turn towards the sun.
+SUN_SETTLE = 1.0
 class SatelliteFlightError(RuntimeError):
     """The flight cannot go on (vessel lost, no control, out of fuel...)."""
 
@@ -408,11 +411,51 @@ class SatelliteFlightDirector:
         self._game.set_throttle(0.0)
         self._game.remove_nodes()
 
-    def _wait_aligned(self, timeout: float = 60.0) -> None:
+    def face_the_sun(self) -> SolarState | None:
+        """Turn the probe so the sun shines on its sides, before a long wait.
+
+        Time warp freezes the vessel's attitude, so a probe left pointing
+        at its last burn keeps the sun wherever it was: on its roof, Sonda
+        Jennifer Pena drained its battery in a 13 h wait (2026-11-30). When
+        the sun stands too far from square to the long axis (see
+        ``sideways_to_sun``), the autopilot turns the probe the least it
+        takes, with the RCS off (its thrusters would push the orbit), and
+        then lets go.
+
+        Returns:
+            The panels' state after the turn (to tell the player how much
+            they make), or ``None`` when the probe has no solar panels.
+
+        Raises:
+            GameUnavailableError: When the game stops answering.
+        """
+        state = self._game.read_solar()
+        if state is None:
+            return None
+        direction = sideways_to_sun(state.roof, state.sun)
+        if direction is None:
+            return state
+        self._deadline = self._clock() + self._timeout
+        if not self._vessel:
+            self._vessel = self._read().vessel  # a resumed probe, no burn yet
+        angle = math.degrees(math.acos(max(-1.0, min(1.0, sum(
+            a * b for a, b in zip(state.roof, state.sun))))))
+        logger.info("The sun stands %.0f° from the roof of the probe: turning it sideways to the "
+                    "sun for the solar panels", angle)
+        self._game.set_rcs(False)
+        self._game.point_along(direction)
+        self._wait_aligned(then="leaving it there")
+        self._game.release_controls()
+        # The panels report their output on the next physics frames.
+        self._sleep(SUN_SETTLE)
+        return self._game.read_solar()
+
+    def _wait_aligned(self, timeout: float = 60.0, then: str = "burning anyway") -> None:
         """Wait until the autopilot points where it was asked.
 
         Args:
-            timeout: Seconds after which the burn goes ahead anyway.
+            timeout: Seconds after which the caller goes ahead anyway.
+            then: What happens after the timeout, for the warning.
         """
         end = self._clock() + timeout
         error = math.inf
@@ -422,7 +465,7 @@ class SatelliteFlightDirector:
             error = self._game.pointing_error()
             if error < ALIGNED_DEGREES:
                 return
-        logger.warning("Still %.0f degrees off target after %.0f s: burning anyway", error, timeout)
+        logger.warning("Still %.0f degrees off target after %.0f s: %s", error, timeout, then)
 
     # -------------------------------------------------------------- helpers
 

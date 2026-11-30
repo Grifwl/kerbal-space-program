@@ -75,6 +75,11 @@ TRIM_TOLERANCE = 0.01
 # A trim pair whose first burn is below this (in m/s) and whose second is
 # not starts with the big one instead (see ``plan_trim``).
 LEADING_TRIM = 5.0
+# The probe is turned before a long wait when the sun stands more than
+# this far from square to its long axis, in degrees (see
+# ``sideways_to_sun``): within it, a side panel facing the sun still gets
+# cos 30° = 87% of the light it would square on.
+SUN_SIDE_DEGREES = 30.0
 # A probe of ours within this angle of the target plane is taken for the
 # contract's probe, in degrees.
 PROBE_PLANE_DEGREES = 2.0
@@ -1050,6 +1055,77 @@ def launch_heading(inclination: float, latitude: float, ascending: bool,
     east = orbital_speed * math.sin(azimuth) - ground_speed
     north = orbital_speed * math.cos(azimuth)
     return math.degrees(math.atan2(east, north)) % 360.0
+
+
+# --------------------------------------------------------------- power
+
+
+@dataclass(frozen=True)
+class SolarState:
+    """How the probe's solar panels stand towards the sun.
+
+    The directions share one inertial frame (any will do: only angles
+    between them matter).
+
+    Attributes:
+        panels: How many solar panels the vessel has.
+        roof: Unit vector along the vessel's long axis, out of its top.
+        sun: Unit vector from the vessel to the sun.
+        power: Electric charge the panels make now, in units per second.
+        charge: Electric charge stored, in units.
+        capacity: Most electric charge the batteries hold, in units.
+    """
+
+    panels: int
+    roof: Vector
+    sun: Vector
+    power: float
+    charge: float
+    capacity: float
+
+    def describe(self) -> str:
+        """Render the power for the log.
+
+        Returns:
+            A line such as ``4 solar panel(s) make 2.4 EC/s, battery 150/200 EC``.
+        """
+        return (f"{self.panels} solar panel(s) make {self.power:.2f} EC/s, battery "
+                f"{self.charge:,.0f}/{self.capacity:,.0f} EC")
+
+
+def sideways_to_sun(roof: Vector, sun: Vector,
+                    max_off: float = SUN_SIDE_DEGREES) -> Vector | None:
+    """Where to point the vessel's roof so the sun shines on its sides.
+
+    The probes carry their panels on their sides (fixed ones all round, or
+    tracking ones that turn about the long axis): they make the most with
+    the sun square to the long axis, and nothing with the sun on the roof
+    or the bottom. Learnt with Sonda Jennifer Pena (2026-11-30): left
+    pointing at its last burn, with the sun over its roof, it ran flat in
+    a 13 h wait. The new direction is the smallest turn that puts the sun
+    square to the axis.
+
+    Args:
+        roof: Unit vector along the long axis, out of the top.
+        sun: Unit vector towards the sun.
+        max_off: Degrees the sun may stand away from square to the axis
+            before a turn is worth it.
+
+    Returns:
+        The direction for the roof (a unit vector square to the sun), or
+        ``None`` when the sun already falls on the sides.
+    """
+    sun = _unit(sun)
+    along = _dot(_unit(roof), sun)  # cosine of the roof-to-sun angle
+    if abs(along) <= math.sin(math.radians(max_off)):
+        return None
+    square = _sub(roof, _scale(sun, _dot(roof, sun)))
+    if _norm(square) < 1e-6:
+        # The roof points straight at (or away from) the sun: any
+        # direction square to the sun is as near as any other.
+        helper = (1.0, 0.0, 0.0) if abs(sun[0]) < 0.9 else (0.0, 1.0, 0.0)
+        square = _cross(sun, helper)
+    return _unit(square)
 
 
 # ------------------------------------------------------------- vectors

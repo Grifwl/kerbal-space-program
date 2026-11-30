@@ -597,6 +597,9 @@ class SatelliteMission:
             wait = first.ut - now
             if self._stop or wait > self._options.alarm_threshold:
                 alarm_ut = self._schedule(burns)
+                # Whoever waits next (this mission, another script or the
+                # player) warps with the probe as it is: sun on its panels.
+                self._face_the_sun()
                 if self._stop or not self._options.wait or not self._wait_for(alarm_ut):
                     return executed, burns
                 # The alarm time has come: plan again from the real orbit,
@@ -611,7 +614,33 @@ class SatelliteMission:
             self._log_orbit(f"After the {first.label.lower()}", target, body_radius)
             step = {PLANE_CHANGE: STEP_TRIM if general else STEP_TRANSFER,
                     RAISE_APOAPSIS: STEP_PERIAPSIS}.get(first.label, STEP_TRIM)
+        # Done: the probe stays in its orbit for good, often active while
+        # the player warps.
+        self._face_the_sun()
         return executed, []
+
+    def _face_the_sun(self) -> None:
+        """Turn the probe sideways to the sun and report what its panels make.
+
+        Only while the probe is the active vessel (commands act on it);
+        see ``SatelliteFlightDirector.face_the_sun``. A probe whose panels
+        make nothing even so (in the planet's shadow, broken or retracted
+        panels) gets a warning, with its battery, so the player can check
+        it before a long warp.
+        """
+        if self._game.active_vessel() != self._vessel:
+            return
+        state = self._director.face_the_sun()
+        if state is None:
+            return
+        if state.power > 0.0:
+            logger.info("%s: %s", self._vessel, state.describe())
+            return
+        message = (f"{self._vessel}: its solar panels make nothing (in the shadow of the planet, "
+                   f"or not facing the sun); battery {state.charge:,.0f}/{state.capacity:,.0f} "
+                   "EC: check it before warping for long")
+        logger.warning(message)
+        self._game.show(Notice(message, NoticeLevel.WARNING, NoticePlacement.BANNER, 10.0))
 
     def _log_orbit(self, when: str, target: TargetOrbit, body_radius: float) -> None:
         """Log the vessel's orbit and its deviation from the target.

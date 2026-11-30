@@ -21,7 +21,7 @@ from ksp_control.domain.model import GameScene, GameSnapshot, LedgerEvent, Resou
 from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
 from ksp_control.domain.rescue import HatchSpot, RescueContract
-from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract
+from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract, SolarState
 from ksp_control.domain.science import ExperimentState, ScienceSpot
 from ksp_control.domain.tourism import (
     ContractStatus,
@@ -2045,6 +2045,23 @@ class SatelliteGamePort(ABC):
 
         Returns:
             How many parts were deployed.
+        """
+
+    @abstractmethod
+    def read_solar(self) -> SolarState | None:
+        """Read how the active vessel's solar panels stand towards the sun.
+
+        Returns:
+            The panels, the vessel's axis, the sun's direction and the
+            charge, or ``None`` when the vessel has no solar panels.
+        """
+
+    @abstractmethod
+    def point_along(self, direction: tuple[float, float, float]) -> None:
+        """Point the vessel's roof along a direction with the autopilot.
+
+        Args:
+            direction: In the frame ``read_solar`` gives its directions in.
         """
 
     # ------------------------------------------------------------- orbital
