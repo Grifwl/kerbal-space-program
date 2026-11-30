@@ -474,6 +474,8 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
                 thrust=float(vessel.available_thrust),
                 mass=mass,
                 heat_ratio=self._heat_ratio(vessel),
+                # Above the terrain, or above the sea where it is closer.
+                height=float(flight.surface_altitude),
             )
 
         return self._call(read)

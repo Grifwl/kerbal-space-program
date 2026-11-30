@@ -17,7 +17,8 @@ A suborbital flight goes through these phases:
    KSP keeps them armed until it is safe, which may be much lower.
 5. **Descent**: the heat shield is held forward until a parachute really
    opens; then the autopilot lets go and physics warp runs until the
-   vessel rests on the ground or the sea.
+   vessel is close to the ground or the sea, so the touchdown happens in
+   real time (under warp it lands harder and breaks landing legs).
 
 An orbital flight is only attempted when KSP's delta-v on the launch pad
 reaches the profile's orbit budget. Otherwise the vessel flies a suborbital
@@ -146,6 +147,14 @@ RESCUE_DEORBIT_MARGIN = 30.0
 # Landing gear goes down under the canopy once slower than this, in m/s:
 # out of the reentry heat and the fast air, long before the ground.
 GEAR_SPEED = 100.0
+# Physics warp under the parachutes stops this high above the ground, in
+# metres, or earlier when the vessel would reach it within
+# GROUND_WARP_SECONDS (game seconds). Under warp the game takes larger
+# physics steps and the director reads the vessel less often per game
+# second: a touchdown under warp lands harder and breaks landing legs
+# (seen in game).
+GROUND_WARP_HEIGHT = 200.0
+GROUND_WARP_SECONDS = 25.0
 # Science under the parachutes is looked at only below this speed, in m/s:
 # the canopies fully open, the capsule coming down gently.
 AIR_SCIENCE_SPEED = 15.0
@@ -158,6 +167,23 @@ CLIMB_SCIENCE_INTERVAL = 2.0
 # A kerbal only goes out in space with at least this long before the
 # reentry, in game seconds.
 SPACE_SCIENCE_TIME = 300.0
+
+
+def _close_to_ground(t: FlightTelemetry) -> bool:
+    """Tell whether a falling vessel is too close to the ground for time warp.
+
+    Close means below ``GROUND_WARP_HEIGHT``, or reaching the ground within
+    ``GROUND_WARP_SECONDS`` at the current descent rate: a capsule falling
+    fast (a parachute torn off, say) gets more real time to settle.
+
+    Args:
+        t: Telemetry of the flown vessel.
+
+    Returns:
+        True when time warp must stay off until the touchdown.
+    """
+    descent_rate = max(0.0, -t.vertical_speed)
+    return t.ground_height < max(GROUND_WARP_HEIGHT, descent_rate * GROUND_WARP_SECONDS)
 
 
 class FlightError(RuntimeError):
@@ -415,6 +441,9 @@ class TourismFlightDirector:
         last_ut = t.ut
         released = False
         gear_down = False
+        # Set once the vessel is close to the ground: physics warp stays
+        # off from then on, whatever else the descent does.
+        near_ground = False
         next_air_science = -math.inf
         next_climb_science = -math.inf
         pitch = 90.0
@@ -559,6 +588,13 @@ class TourismFlightDirector:
                     phase = Phase.DESCENT  # came down without needing the chutes
 
             elif phase is Phase.DESCENT:
+                if not near_ground and not t.on_ground and _close_to_ground(t):
+                    # Real time for the touchdown: checked before the warp
+                    # below may be started, so it never is this low.
+                    near_ground = True
+                    self._game.set_physics_warp(0)
+                    logger.info("Close to the ground (%.0f m, %.1f m/s): time warp off",
+                                t.ground_height, -t.vertical_speed)
                 if not released and (t.on_ground or self._game.parachutes_open()):
                     # The canopy now holds the capsule upright; fighting it
                     # with the autopilot would only spin the vessel.
@@ -567,7 +603,8 @@ class TourismFlightDirector:
                     if profile.use_rcs:
                         self._game.set_rcs(False)
                     released = True
-                    if profile.warp and profile.physics_warp > 0 and not t.on_ground:
+                    if (profile.warp and profile.physics_warp > 0 and not t.on_ground
+                            and not near_ground):
                         self._game.set_physics_warp(profile.physics_warp)
                 if (released and self._science is not None and not t.on_ground
                         and t.surface_speed < AIR_SCIENCE_SPEED
@@ -578,7 +615,11 @@ class TourismFlightDirector:
                         self._game.set_physics_warp(0)
                         self._sleep(1.0)
                         self._collect_science(Moment.AIR)
-                        if profile.warp and profile.physics_warp > 0:
+                        # The science may take a while: not started again
+                        # if the ground got close meanwhile.
+                        t = self._read_own()
+                        near_ground = near_ground or _close_to_ground(t)
+                        if profile.warp and profile.physics_warp > 0 and not near_ground:
                             self._game.set_physics_warp(profile.physics_warp)
                         continue
                 if released and not gear_down and not t.on_ground and t.surface_speed < GEAR_SPEED:

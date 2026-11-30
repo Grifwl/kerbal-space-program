@@ -679,6 +679,8 @@ class FlightTelemetry:
         heat_ratio: Temperature of the hottest part as a fraction of the
             temperature it withstands (inside or skin, whichever is
             closer); 0 when unknown.
+        height: Height above the ground beneath the vessel, or above the
+            sea where that is closer, in metres; ``None`` when unknown.
     """
 
     vessel: str
@@ -706,6 +708,17 @@ class FlightTelemetry:
     thrust: float = 0.0
     mass: float = 0.0
     heat_ratio: float = 0.0
+    height: float | None = None
+
+    @property
+    def ground_height(self) -> float:
+        """Height above the surface below, at worst the altitude.
+
+        Returns:
+            ``height`` when known; otherwise the altitude above sea level,
+            which is the same over the sea and too high over land.
+        """
+        return self.altitude if self.height is None else self.height
 
     @property
     def on_ground(self) -> bool:

@@ -396,9 +396,12 @@ Each flight:
    safe to open (or below 2 km anyway); the game then opens them when it
    is safe. The autopilot keeps the heat shield forward until a canopy
    really opens, then lets go, and physics warp runs under the canopies
-   (`--physics-warp`, `--no-warp`). Landing legs and retractable wheels,
-   if the craft has any, are lowered under the canopies once slower than
-   100 m/s: away from the reentry heat and long before the ground.
+   (`--physics-warp`, `--no-warp`) until 200 m above the ground or the
+   sea (higher when falling fast): the touchdown happens in real time,
+   because under warp it lands harder and breaks landing legs. Landing
+   legs and retractable wheels, if the craft has any, are lowered under
+   the canopies once slower than 100 m/s: away from the reentry heat and
+   long before the ground.
 6. **Recovers** the vessel and the pieces of it that landed (same rules as
    `ksp-recover`, but only this craft and its debris, and a kerbal that
    came down under its own parachute after gathering science; other

@@ -404,6 +404,8 @@ class SimulatedHop(TourismGamePort):
     gear_lowered: list[tuple[float, float]] = field(default_factory=list)
     # (altitude, dynamic pressure in Pa) while climbing under power.
     climb_q: list[tuple[float, float]] = field(default_factory=list)
+    # (altitude, factor) each time the physics warp was set.
+    physics_warps: list[tuple[float, int]] = field(default_factory=list)
 
     # Physics -------------------------------------------------------------
     def _burning(self) -> list[_Engine]:
@@ -513,6 +515,7 @@ class SimulatedHop(TourismGamePort):
 
     def set_physics_warp(self, factor: int) -> None:
         self.physics_warp = factor
+        self.physics_warps.append((self.altitude, factor))
 
     def read_propulsion(self) -> Propulsion:
         left = sum(e.thrust * e.burn_time for e in self.engines if e.attached)
@@ -571,6 +574,18 @@ def test_hop_reaches_space_jettisons_and_lands():
     assert sim.rcs == [True, False]
     # Heat peaks are reported for the climb and for the way down.
     assert 0 < report.ascent_heat <= 1 and 0 < report.reentry_heat <= 1
+
+
+def test_physics_warp_stops_before_the_touchdown():
+    """Under the canopies the warp runs, but the vessel lands in real time."""
+    sim = SimulatedHop()
+    _director(sim, target_apoapsis=75_000, physics_warp=2).fly()
+    started = [altitude for altitude, factor in sim.physics_warps if factor > 0]
+    assert started and min(started) > 200
+    # Stopped still in the air, close to the ground, and never started again.
+    last_start = max(i for i, (_, factor) in enumerate(sim.physics_warps) if factor > 0)
+    stop_altitude, factor = sim.physics_warps[last_start + 1]
+    assert factor == 0 and 0 < stop_altitude <= 200
 
 
 def _peak_q(sim: SimulatedHop) -> float:
