@@ -139,9 +139,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "the temperature it withstands; 0 = never (default: 80).")
     parser.add_argument("--min-throttle", type=float, default=0.1,
                         help="Lowest throttle the air limits may set (default: 0.1).")
-    parser.add_argument("--no-rcs", action="store_true",
-                        help="Leave the RCS off (by default it is switched on above the "
-                             "atmosphere, to aim the burns in space).")
     parser.add_argument("--no-warp", action="store_true",
                         help="Never use time warp (waits for the window and the burns in real "
                              "time).")
@@ -205,7 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         max_dynamic_pressure=args.max_q * 1000.0,
         max_drag_ratio=args.max_drag,
         min_throttle=args.min_throttle,
-        use_rcs=not args.no_rcs,
+        # The RCS stays off: its thrusters push the probe off its orbit.
+        use_rcs=False,
         max_heat_ratio=args.max_heat / 100.0,
         orbit_apoapsis=args.orbit,
         orbit_turn_shape=args.turn_shape,

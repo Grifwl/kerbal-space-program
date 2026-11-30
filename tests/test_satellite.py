@@ -729,6 +729,7 @@ class BurnSim(SatelliteGamePort):
         self.factor = 0
         self.factors: list[int] = []
         self.panel: list[str | None] = []
+        self.rcs: list[bool] = []
 
     def advance(self, dt: float) -> None:
         if self.node is not None and self.throttle > 0:
@@ -777,7 +778,7 @@ class BurnSim(SatelliteGamePort):
     def launch_site(self): raise NotImplementedError
     def has_control(self): return True
     def point(self, pitch, heading): pass
-    def set_rcs(self, on): pass
+    def set_rcs(self, on): self.rcs.append(on)
     def jettison_fairings(self): return 0
     def deploy_equipment(self): return 0
     def orbit_elements(self): return self.orbit
@@ -810,6 +811,8 @@ def test_a_node_burn_warps_close_and_stops_on_the_node():
     # Warped to a little before the burn start (centred on the node).
     assert len(sim.warped_to) == 1 and sim.warped_to[0] < 2_000.0 - 5.0
     assert sim.stages == 0
+    # The RCS is switched off before turning, and never on again.
+    assert sim.rcs == [False]
 
 
 def test_the_last_engine_is_never_staged_away():

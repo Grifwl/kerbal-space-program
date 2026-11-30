@@ -731,10 +731,10 @@ files.
    staging as in the orbital tourist flights, circular orbit at `--orbit`
    (80 km). The turn defaults to `--turn-shape 0.6`, flatter than the
    proportional one, which cost 979 m/s of circularization on the first
-   flight. Above the atmosphere the fairings are jettisoned and the RCS
-   is switched on (off during the climb, to save monopropellant; on for
-   aiming every burn in space; `--no-rcs` never); in orbit the solar
-   panels and antennas are deployed. Stages below the last one that
+   flight. Above the atmosphere the fairings are jettisoned; in orbit
+   the solar panels and antennas are deployed. The RCS stays off for
+   the whole flight and is switched off before every burn: with it on,
+   the thrusters fire while the probe turns and push it off its orbit. Stages below the last one that
    ignites an engine are never activated.
 3. **Plane change**: at the node where the parking orbit crosses the
    target plane, a burn turns the velocity into it (usually a few m/s

@@ -13,8 +13,7 @@ about coming back:
    target plane; throttle down while the air pushes back too hard; stage
    when the engines of a stage burn out; cut the engines when the apoapsis
    reaches the parking orbit (relight if the air pulls it clearly below).
-   Above the atmosphere the fairings are jettisoned and the RCS is
-   switched on, so the autopilot can aim every burn in space with it.
+   Above the atmosphere the fairings are jettisoned.
 3. **Circularization**: a node at the apoapsis raises the periapsis to the
    same altitude. A long burn loses some of its push past the apoapsis; if
    the periapsis is still in the atmosphere, a prograde top-up lifts it
@@ -27,6 +26,12 @@ without engines for the burns still to come.
 Node burns (``execute``) aim along the node, warp until shortly before
 it, burn centred on it and stop when the node's remaining delta-v is
 (nearly) zero or starts growing again.
+
+The RCS stays off for the whole flight, and is switched off before every
+burn (a probe resumed from an earlier flight may have it on). Learnt in
+flight: with the RCS on, the autopilot fires the translation thrusters
+while it turns the probe, and their push changes the orbit noticeably
+(the same seen on the rescue approaches, see ``rescue_operation``).
 
 While the player switches to another vessel the director waits without
 commanding anything: every control acts on the active vessel.
@@ -102,8 +107,9 @@ class SatelliteFlightDirector:
         Args:
             game: Port to the game.
             profile: How to climb (turn, air limits, parking orbit
-                altitude in ``orbit_apoapsis``, warp, and ``use_rcs``:
-                switch the RCS on above the atmosphere).
+                altitude in ``orbit_apoapsis``, warp). Its ``use_rcs``
+                is ignored: the RCS always stays off (see the module
+                docstring).
             interval: Seconds between readings.
             stage_delay: Minimum seconds between two stagings.
             timeout: Real seconds each ascent or burn may take.
@@ -196,13 +202,6 @@ class SatelliteFlightDirector:
             if not reached_space and t.altitude >= t.atmosphere_depth:
                 reached_space = True
                 jettisoned = self._game.jettison_fairings()
-                if profile.use_rcs:
-                    # Off during the climb, where the engines' gimbal steers
-                    # and RCS would only burn monopropellant; on from here
-                    # so the autopilot can use the thrusters to aim every
-                    # burn in space (a vessel launched by kRPC starts with
-                    # the RCS off).
-                    self._game.set_rcs(True)
                 logger.info("Above %.0f m (apoapsis %.0f m)%s", t.atmosphere_depth, t.apoapsis,
                             f": {jettisoned} fairing(s) jettisoned" if jettisoned else "")
             if reached_space and (throttle == 0.0 or t.vertical_speed < 0):
@@ -341,6 +340,9 @@ class SatelliteFlightDirector:
         start = burn.ut - duration / 2.0
         self._game.remove_nodes()
         self._game.add_maneuver(burn)
+        # Turning with the RCS on fires its thrusters and pushes the probe
+        # off its orbit: the reaction wheels and the engine gimbal aim it.
+        self._game.set_rcs(False)
         self._game.aim_at_node()
         t = self._read_own()
         logger.info("%s, about %.0f s of burn, starting in %.0f s", burn.describe(), duration,
