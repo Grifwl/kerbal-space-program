@@ -5,9 +5,10 @@ orbits) that fill the craft, launches it with a pilot (taking turns) and
 the tourists, flies above the atmosphere (and into orbit when a tourist
 wants it), lands under parachutes, recovers the vessel and its debris and
 starts again. On the way it gathers the science that still pays (the
-craft's experiments, and the pilot's EVA report and surface sample when
-stepping out is safe: on the pad, in space, under the parachutes, on the
-ground); ``--no-science`` turns that off. Ctrl+C asks it to stop once the
+craft's experiments, even without crew, and the EVA report and surface
+sample of a crew member who is not a tourist, when stepping out is safe:
+on the pad, in space, under the parachutes, on the ground);
+``--no-science`` turns that off. Ctrl+C asks it to stop once the
 flight under way has landed and been recovered (no more contracts are
 accepted); a second Ctrl+C stops it at once, leaving the vessel in flight
 to you.
@@ -180,7 +181,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-science", action="store_true",
                         help="Gather no science. By default each flight runs the experiments "
                              "that still pay (the craft's own, and the EVA report and surface "
-                             "sample of its pilot, or of a rescued kerbal, who steps out on the "
+                             "sample of a crew member who is not a tourist (any trade, or a "
+                             "rescued kerbal), who steps out on the "
                              "pad, in space, under the parachutes and on the ground when that "
                              "is safe, holds on at the hatch and boards again).")
     parser.add_argument("--min-science", type=float, default=1.0,

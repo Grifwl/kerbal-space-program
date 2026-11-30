@@ -546,7 +546,9 @@ unexplored. The game may show its results window each time: it does not
 stop anything.
 
 - The craft's own experiments (the pod's crew report, or any science part
-  it carries) run without anyone leaving the vessel. Once an experiment
+  it carries) run without anyone leaving the vessel, and without anyone
+  aboard: the command module (a probe core on a rescue flight) runs them.
+  Only the crew report needs crew in the part, as the game requires. Once an experiment
   has its result, the doors or cover it opened are closed again (the
   SC-9001 Science Jr.'s doors, the Mystery Goo's cover). With an
   **Experiment Storage Unit** on board, its "Collect All" is used after
@@ -556,9 +558,10 @@ stop anything.
 - The **EVA report** and the **surface sample** only exist while a kerbal
   is outside, so the first visit to a place means stepping out to see;
   the place is then remembered for the rest of the run (the launch pad is
-  tried once per run, not every flight). The pilot goes out, or, on a
-  rescue flight (no pilot), the rescued kerbal once aboard; never a
-  tourist (the game does not let them).
+  tried once per run, not every flight). Only these need a kerbal: one
+  of the crew goes out, whatever their trade (pilot, scientist,
+  engineer), or, on a rescue flight (no crew of its own), the rescued
+  kerbal once aboard; never a tourist (the game does not let them).
   - The kerbal holds on to the pod at the hatch while it works, and
     boards again: the data goes into the pod with it, and it is recovered
     with the vessel. It **never lets go on purpose**, not even on the

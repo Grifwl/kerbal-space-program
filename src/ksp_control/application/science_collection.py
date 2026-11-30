@@ -13,7 +13,9 @@ calm enough for it (``Moment``):
 
 Each time, the experiments of the vessel's own parts (the crew report, a
 Science Jr....) that would gather science worth having run first: nobody
-has to go out. Each result is gathered once per flight, since the game
+has to go out, and nobody needs to be aboard for them (the probe core of
+a rescue flight runs them too), apart from the crew report, which the game
+only allows with crew in the part. Each result is gathered once per flight, since the game
 only adds it to the subject when it is recovered. Once an experiment has
 its result, the doors or cover it opened (the SC-9001 Science Jr.'s doors,
 the Mystery Goo's cover) are closed again, and an Experiment Storage Unit
@@ -22,8 +24,9 @@ run again, like the crew report, are then free for the next place.
 
 Then, when a kerbal's experiment (the EVA report, the surface sample) may
 still pay at that spot (``SpotMemory``), a crew member who is not a
-tourist steps out of the hatch: the pilot, or else a rescued kerbal on
-the way home (tourists cannot go out). It holds on to the pod at the
+tourist steps out of the hatch: one of the vessel's crew, whatever their
+trade (pilot, scientist, engineer), or else a rescued kerbal on the way
+home (tourists cannot go out). It holds on to the pod at the
 hatch while it runs what pays there, and climbs back in: the data it
 carries goes into the pod with it, and it is recovered with the vessel.
 It never lets go on purpose, not even on the ground, where a capsule left

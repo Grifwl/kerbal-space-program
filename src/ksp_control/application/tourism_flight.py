@@ -664,6 +664,10 @@ class TourismFlightDirector:
         left = self._game.read_propulsion()
         logger.info("In orbit: periapsis %.0f m, apoapsis %.0f m; %.0f m/s left",
                     t.periapsis, t.apoapsis, left.delta_v)
+        # The first calm moment up here: a rescue may keep the craft busy
+        # for an hour before the next one (seen in game: a materials study
+        # in reach all through the rendezvous).
+        self._collect_science(Moment.SPACE)
         if self._rescue is not None and self._rescuer is not None:
             # What the rescue may spend: beyond the way home (from a little
             # higher, where the pod is) and the reserve.

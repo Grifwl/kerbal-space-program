@@ -20,7 +20,14 @@ from ksp_control.domain.science import (
 )
 from ksp_control.domain.tourism import Mission
 from ksp_control.application.tourism_flight import FlightReport
-from tests.test_tourism import FakeGame, FakeRecovery, SimulatedHop, _director, contract
+from tests.test_tourism import (
+    FakeGame,
+    FakeRecovery,
+    SimulatedHop,
+    SimulatedOrbit,
+    _director,
+    contract,
+)
 
 HOME = "Cruise John Doe"
 PILOT = "Jebediah Kerman"
@@ -447,7 +454,7 @@ class FakeCollector:
 
     def collect(self, moment: Moment) -> None:
         # The physics warp in force while the collector works.
-        self.moments.append((moment, self.hop.physics_warp))
+        self.moments.append((moment, getattr(self.hop, "physics_warp", 0)))
         if moment is Moment.AIR:
             self.results = (ScienceResult("EVA Report while flying over Water", 8.0, True),)
             self.left_out = ("Jebediah Kerman",)
@@ -468,6 +475,27 @@ def test_hop_gathers_science_on_the_pad_under_the_chutes_and_on_the_ground():
     assert hop.physics_warp == 0 and fake.waited
     assert fake.flights == ["Hopper"]
     assert report.science == fake.results and report.left_out == ("Jebediah Kerman",)
+
+
+def test_orbital_flight_gathers_science_as_soon_as_it_is_in_orbit():
+    """In orbit right after the circularization, again after the orbit is counted,
+    and after the deorbit burn."""
+    sim = SimulatedOrbit()
+    director = _director(sim)
+    fake = FakeCollector(sim)
+    director._science = fake
+    counted: list[int] = []
+
+    def orbit_counted() -> bool:
+        # Science was already looked at once in orbit before this wait.
+        counted.append(sum(m is Moment.SPACE for m, _ in fake.moments))
+        return True
+
+    director.fly(Mission.ORBITAL, orbit_counted)
+    assert counted and counted[0] == 1
+    spaces = [m for m, _ in fake.moments if m is Moment.SPACE]
+    assert len(spaces) >= 2
+    assert fake.moments[0][0] is Moment.PAD and fake.moments[-1][0] is Moment.SURFACE
 
 
 def test_campaign_recovers_the_kerbal_left_outside():
