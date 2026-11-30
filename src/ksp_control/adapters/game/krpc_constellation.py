@@ -40,6 +40,7 @@ from ksp_control.application.ports import (
     Direction,
     GameUnavailableError,
     Notice,
+    TurnGamePort,
     VesselOrbit,
 )
 from ksp_control.domain.constellation import Body, Orbit, orbital_speed
@@ -66,7 +67,7 @@ def _enum_name(value: Any) -> str:
     return str(getattr(value, "name", value)).lower()
 
 
-class KrpcConstellationGame(ConstellationGamePort):
+class KrpcConstellationGame(ConstellationGamePort, TurnGamePort):
     """Reads orbits and flies the carrier and the probes of a constellation.
 
     Responsibilities: find vessels by name, translate their orbits into
@@ -569,6 +570,53 @@ class KrpcConstellationGame(ConstellationGamePort):
             True while paused.
         """
         return self._call(lambda conn: bool(conn.krpc.paused))
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or unpause the game (``KRPC.paused`` can be written too).
+
+        Args:
+            paused: True to pause.
+        """
+        def write(conn: Any) -> None:
+            conn.krpc.paused = bool(paused)
+
+        self._call(write)
+
+    def active_situation(self) -> str | None:
+        """Read the situation of the active vessel.
+
+        Returns:
+            The situation in lower case ("orbiting"), ``None`` outside the
+            flight scene.
+        """
+        def read(conn: Any) -> str | None:
+            if read_scene(conn) is not GameScene.FLIGHT:
+                return None
+            vessel = conn.space_center.active_vessel
+            if vessel is None:
+                return None
+            return str(getattr(vessel.situation, "name", vessel.situation)).lower()
+
+        return self._call(read)
+
+    def max_rails_warp(self) -> int:
+        """Highest time warp factor the game allows right now.
+
+        Returns:
+            The factor.
+        """
+        return self._call(lambda conn: int(conn.space_center.maximum_rails_warp_factor))
+
+    def set_rails_warp(self, factor: int) -> None:
+        """Set the time warp factor.
+
+        Args:
+            factor: 0 (normal time) to 7.
+        """
+        def write(conn: Any) -> None:
+            conn.space_center.rails_warp_factor = int(factor)
+
+        self._call(write)
 
     def show(self, notice: Notice) -> None:
         """Show a message on the game screen; never fails.

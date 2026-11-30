@@ -42,6 +42,18 @@ game completes a rescue contract, the empty pod left in orbit is
 discarded, as the tracking station's "terminate" does
 (``discard_rescue_pods``).
 
+With a shared flight turn (``FlightTurn``), each round waits for the turn
+before anything is accepted or launched, and for the alarm of any other
+script's parked vessel due within a tourist flight (``ORBITAL_FLIGHT_TIME``)
+to be dealt with by that script; rescues whose flight would still be under
+way at such an alarm wait for a later round. The round gives the turn up
+once the vessel is recovered: the other scripts (``ksp-satellite``, ``ksp-constellation``)
+fly between the rounds, and while a rescue craft waits for a far burn,
+parked (see ``TourismFlightDirector``). The alarms set by a script waiting
+for them neither stop the campaign nor postpone a rescue: that script
+takes the game back once it is free. The check that no vessel is in
+flight then lets a vessel parked or left in orbit by a script be.
+
 When a flight would leave seats empty, unwanted offers may be declined one
 at a time so that KSP offers others in their place (``OfferCleanup``):
 contracts of the types given (part tests) and, with ``decline_moves``,
@@ -60,6 +72,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TypeVar
 
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import (
     DiscardOutcome,
     GameUnavailableError,
@@ -357,6 +370,8 @@ class TourismCampaign:
         designs: VesselDesignsPort | None = None,
         rescue_port: RescuePort | None = None,
         missions: SatelliteMissionsPort | None = None,
+        turn: FlightTurn | None = None,
+        wait_to_launch: Callable[[float], None] | None = None,
     ) -> None:
         """Create the campaign.
 
@@ -382,7 +397,16 @@ class TourismCampaign:
                 contracts, the only vessels a contract may ask to move
                 (``options.decline_moves``); ``None`` counts as an empty
                 registry.
+            turn: The flight turn shared with the other scripts; ``None``
+                runs as if alone.
+            wait_to_launch: Waits, before a craft with a launch window is
+                launched, until a few minutes before the window (normally
+                ``TourismFlightDirector.wait_off_the_pad``), so it does not
+                drain its battery on the pad; ``None``: the craft waits on
+                the pad.
         """
+        self._turn = turn
+        self._wait_to_launch = wait_to_launch
         self._game = game
         self._missions = missions
         self._rescue_port = rescue_port
@@ -461,42 +485,57 @@ class TourismCampaign:
             return CampaignResult(reason, tuple(flights), start_funds, funds, alarm=alarm,
                                   start_science=start_science, end_science=science)
 
-        while True:
-            funds = self._retry(self._game.funds)
-            science = self._retry(self._game.science)
-            if self.stop_requested:
-                return stop(StopReason.STOP_REQUESTED)
-            if funds >= options.target_funds:
-                return stop(StopReason.TARGET_REACHED)
-            if options.target_science is not None and science >= options.target_science:
-                return stop(StopReason.SCIENCE_REACHED)
-            if options.max_flights is not None and len(flights) >= options.max_flights:
-                return stop(StopReason.FLIGHT_LIMIT)
-            # Before anything is accepted or launched: the player is about
-            # to be needed elsewhere.
-            alarm = self.alarm_in_the_way()
-            if alarm is not None:
-                return stop(StopReason.ALARM, alarm)
+        try:
+            while True:
+                funds = self._retry(self._game.funds)
+                science = self._retry(self._game.science)
+                if self.stop_requested:
+                    return stop(StopReason.STOP_REQUESTED)
+                if funds >= options.target_funds:
+                    return stop(StopReason.TARGET_REACHED)
+                if options.target_science is not None and science >= options.target_science:
+                    return stop(StopReason.SCIENCE_REACHED)
+                if options.max_flights is not None and len(flights) >= options.max_flights:
+                    return stop(StopReason.FLIGHT_LIMIT)
+                # Nothing is accepted or launched while another script
+                # flies, nor when the flight would still be under way at the
+                # alarm of another script's parked vessel.
+                if self._turn is not None and not self._turn.make_room(
+                        f"{options.craft} flight {len(flights) + 1}", ORBITAL_FLIGHT_TIME,
+                        cancelled=lambda: self.stop_requested):
+                    return stop(StopReason.STOP_REQUESTED)
+                # Before anything is accepted or launched: the player is about
+                # to be needed elsewhere.
+                alarm = self.alarm_in_the_way()
+                if alarm is not None:
+                    return stop(StopReason.ALARM, alarm)
 
-            self._check_no_vessel_in_flight()
-            # Before planning: the crew of a vessel on the pad is not
-            # available until it is recovered.
-            self._clear_launch_pad()
-            plan = self._retry(self.next_plan)
-            if plan.seats_used < self._seats and options.declines:
-                plan = self._make_room_for_offers(plan)
-            if self.stop_requested:
-                # Asked while offers were being declined: accept nothing.
-                return stop(StopReason.STOP_REQUESTED)
-            plan = self._accept(plan)
-            # The rescued kerbal takes the pilot's seat; a second one needs
-            # a passenger seat the tourists leave empty.
-            rescues = self._prepare_rescues(
-                min(options.max_rescues, MAX_RESCUES) if plan.seats_used < self._seats else 1)
-            if plan.is_empty and not rescues:
-                return stop(StopReason.NO_CONTRACTS)
+                self._check_no_vessel_in_flight()
+                # Before planning: the crew of a vessel on the pad is not
+                # available until it is recovered.
+                self._clear_launch_pad()
+                plan = self._retry(self.next_plan)
+                if plan.seats_used < self._seats and options.declines:
+                    plan = self._make_room_for_offers(plan)
+                if self.stop_requested:
+                    # Asked while offers were being declined: accept nothing.
+                    return stop(StopReason.STOP_REQUESTED)
+                plan = self._accept(plan)
+                # The rescued kerbal takes the pilot's seat; a second one needs
+                # a passenger seat the tourists leave empty.
+                rescues = self._prepare_rescues(
+                    min(options.max_rescues, MAX_RESCUES) if plan.seats_used < self._seats else 1)
+                if plan.is_empty and not rescues:
+                    return stop(StopReason.NO_CONTRACTS)
 
-            flights.append(self._flight(len(flights) + 1, plan, rescues))
+                flights.append(self._flight(len(flights) + 1, plan, rescues))
+                if self._turn is not None:
+                    # Recovered: the other scripts may fly before the next round.
+                    self._turn.release()
+        finally:
+            # Whatever ends the campaign, the other scripts may fly.
+            if self._turn is not None:
+                self._turn.release()
 
     def alarm_in_the_way(self) -> GameAlarm | None:
         """The game alarm that keeps the next flight on the ground, if any.
@@ -507,7 +546,16 @@ class TourismCampaign:
         """
         if self._options.alarm_margin is None:
             return None
-        return alarm_in_the_way(self._retry(self._game.read_alarms), self._options.alarm_margin)
+        return alarm_in_the_way(self._alarms(), self._options.alarm_margin)
+
+    def _alarms(self) -> list[GameAlarm]:
+        """The game alarms that may keep a flight on the ground.
+
+        Returns:
+            Every alarm, except those of scripts parked waiting for them.
+        """
+        alarms = self._retry(self._game.read_alarms)
+        return alarms if self._turn is None else self._turn.foreign_alarms(alarms)
 
     # ---------------------------------------------------------------- rescue
 
@@ -563,18 +611,35 @@ class TourismCampaign:
                         (target.apoapsis_radius - rotation.radius) / 1000.0,
                         format_duration(plans[-1].duration))
         if options.alarm_margin is not None:
-            alarms = self._retry(self._game.read_alarms)
-            while plans:
-                alarm = alarm_in_the_way(alarms, plans[-1].duration)
+            alarms = self._alarms()
+            # With the turn, a second rescue waits for its intercept parked,
+            # leaving the game to the others: only the first one is checked.
+            checked = len(plans) if self._turn is None else min(1, len(plans))
+            while checked:
+                alarm = alarm_in_the_way(alarms, plans[checked - 1].duration)
                 if alarm is None:
                     break
-                postponed = plans.pop()
-                logger.warning("Rescue of %s postponed: game alarm \"%s\" goes off in %s, "
-                               "before the flight would be back. It stays accepted for a later "
-                               "flight", postponed.kerbal, alarm.title,
-                               format_duration(alarm.seconds_away))
+                for postponed in plans[checked - 1:]:
+                    logger.warning("Rescue of %s postponed: game alarm \"%s\" goes off in %s, "
+                                   "before the flight would be back. It stays accepted for a "
+                                   "later flight", postponed.kerbal, alarm.title,
+                                   format_duration(alarm.seconds_away))
+                del plans[checked - 1:]
+                checked -= 1
             if not plans:
                 logger.warning("This flight carries the tourists only, with a pilot")
+        if plans and self._turn is not None:
+            # The first rescue holds the turn all along (the window wait,
+            # the climb, the rendezvous): another script's parked vessel due
+            # meanwhile comes first, and the rescues wait for a later round.
+            due = self._turn.parked_before(rotation.ut + plans[0].duration)
+            if due is not None:
+                for postponed in plans:
+                    logger.warning("Rescue of %s postponed: %s has to maneuver %s before the "
+                                   "flight would be back. It stays accepted for a later flight",
+                                   postponed.kerbal, due.script, due.doing)
+                logger.warning("This flight carries the tourists only, with a pilot")
+                plans = []
         return tuple(plans)
 
     def _take_on(self, contract: RescueContract) -> tuple[str, Orbit] | None:
@@ -678,6 +743,25 @@ class TourismCampaign:
     # ------------------------------------------------------------- one round
 
     def _check_no_vessel_in_flight(self) -> None:
+        """Refuse to go on while the player is in the middle of a flight.
+
+        With the turn, a vessel parked or left in orbit by a script does
+        not count (see ``FlightTurn.busy_vessel``).
+
+        Raises:
+            CampaignError: When the active vessel is in the air or in space.
+        """
+        if self._turn is None:
+            self._check_no_vessel_in_flight_alone()
+            return
+        busy = self._retry(self._turn.busy_vessel)
+        if busy is not None:
+            raise CampaignError(
+                f"{busy} is in flight; land and recover it first (or go to the space center), "
+                "then run the campaign again"
+            )
+
+    def _check_no_vessel_in_flight_alone(self) -> None:
         """Refuse to go on while a vessel is flying.
 
         Launching switches to a new vessel, and KSP deletes a vessel left
@@ -880,6 +964,9 @@ class TourismCampaign:
                 logger.info("  Waiting for a later flight: %s",
                             ", ".join(t.kerbal or t.itinerary for t in boarding.left_behind))
 
+        if rescues and rescues[0].window is not None and self._wait_to_launch is not None:
+            # Off the pad: a probe core drains the battery while it waits.
+            self._wait_to_launch(rescues[0].window.ut)
         funds_before = self._retry(self._game.funds)
         vessel = self._game.launch(options.craft, [*crew_pilot, *tourists], self._vessel_name())
         if self._designs is not None and vessel != options.craft:

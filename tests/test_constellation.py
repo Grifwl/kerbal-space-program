@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from ksp_control.adapters.persistence.json_flight_turn import MemoryFlightTurn, MemoryTurnBoard
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import (
     ConstellationGamePort,
     Direction,
@@ -39,6 +41,7 @@ from ksp_control.domain.constellation import (
     signed_angle,
 )
 from ksp_control.domain.model import GameScene
+from ksp_control.domain.satellite import RAILS_WARP_RATES as RAILS_RATES
 from ksp_control.domain.tourism import Propulsion
 
 MUN = Body("Mun", 6.5138398e10, 200_000.0, 2_429_559.0)
@@ -238,6 +241,10 @@ class SimGame(ConstellationGamePort):
     pause_polls: int = 0
     warped_while_paused: bool = False
     _measure_after: str | None = None
+    # Time warp set by the flight turn (a factor of RAILS_RATES), and how
+    # many times something unpaused the game.
+    warp_factor: int = 0
+    unpauses: int = 0
 
     # -- time --------------------------------------------------------------
 
@@ -245,6 +252,9 @@ class SimGame(ConstellationGamePort):
         """Let real (and game) time run, burning the active engine."""
         self.last_sleep = seconds
         self.real += seconds
+        if self.warp_factor and self.throttle == 0.0 and self.pause_polls == 0:
+            # Warping between maneuvers: game time runs faster.
+            self.now += seconds * (RAILS_RATES[self.warp_factor] - 1)
         left = seconds
         while left > 1e-9:
             step = min(left, 0.02 if self.throttle > 0 else left)
@@ -475,6 +485,24 @@ class SimGame(ConstellationGamePort):
     def show(self, notice: Notice) -> None:
         self.notices.append(notice)
 
+    # -- what the shared flight turn needs ----------------------------------
+
+    def set_paused(self, paused: bool) -> None:
+        if not paused and self.pause_polls > 0:
+            self.unpauses += 1
+            self.pause_polls = 0
+
+    def active_situation(self) -> str | None:
+        return "orbiting" if self.active_vessel() is not None else None
+
+    def max_rails_warp(self) -> int:
+        return 7
+
+    def set_rails_warp(self, factor: int) -> None:
+        if self.pause_polls > 0 and factor:
+            self.warped_while_paused = True
+        self.warp_factor = factor
+
     def comms_power(self, vessel: str) -> float:
         return self.vessels[vessel].power if vessel in self.vessels else 0.0
 
@@ -497,13 +525,18 @@ def _game(probes: int = 6) -> SimGame:
     return game
 
 
-def _deployer(game: SimGame, probes: int = 6, **options) -> ConstellationDeployer:
+def _deployer(game: SimGame, probes: int = 6, board: MemoryTurnBoard | None = None,
+              **options) -> ConstellationDeployer:
     plan = plan_constellation(MUN, probes)
     people = iter(f"Person {i}" for i in range(1, 1000))
     defaults = dict(body_label="Muna", poll=5.0)
     defaults.update(options)
+    turn = None
+    if board is not None:
+        turn = FlightTurn(MemoryFlightTurn(board, "ksp-constellation"), game, sleep=game.sleep,
+                          clock=game.clock, poll=5.0)
     return ConstellationDeployer(game, plan, DeploymentOptions(**defaults), lambda: next(people),
-                                 sleep=game.sleep, clock=game.clock)
+                                 sleep=game.sleep, clock=game.clock, turn=turn)
 
 
 def _check_ring(game: SimGame, report, probes: int = 6) -> None:
@@ -609,6 +642,31 @@ def test_a_paused_game_holds_every_command_until_unpaused(caplog):
     assert state["done"] and game.pause_polls == 0
     assert not game.warped_while_paused
     assert "The game is paused" in caplog.text
+
+
+def test_with_the_turn_the_waits_leave_the_game_to_others_and_alarms_are_unpaused():
+    game = _game()
+    board = MemoryTurnBoard()
+    seen = {"parked": False, "fired": set()}
+
+    def alarms_ring(sim: SimGame) -> None:
+        if board.state.parked:
+            seen["parked"] = True
+            assert board.state.holder is None          # others may fly meanwhile
+        for ut, _, title in sim.alarms:
+            if sim.now >= ut and (ut, title) not in seen["fired"]:
+                # A stock alarm: it stops the warp and pauses the game.
+                seen["fired"].add((ut, title))
+                sim.pause_polls, sim.warp_factor = 10_000, 0
+
+    game.on_time = alarms_ring
+    report = _deployer(game, board=board, alarm_threshold=0.0).run()
+    _check_ring(game, report)
+    assert seen["parked"] and seen["fired"]
+    assert game.unpauses == len(seen["fired"]) and not game.warped_while_paused
+    # Done: the turn is free, the active vessel left in orbit for the others.
+    assert board.state.holder is None and board.state.parked == ()
+    assert board.state.left == (game.active,)
 
 
 def test_long_laps_set_an_alarm_instead_of_warping_and_can_stop_and_resume():

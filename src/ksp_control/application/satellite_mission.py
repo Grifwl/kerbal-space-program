@@ -35,6 +35,23 @@ When an alarm time comes the probe must be the active vessel:
   ``WARNING_INTERVAL`` and waits until they switch to the probe or go to
   the space center.
 
+With a shared flight turn (``FlightTurn``) the mission waits for the
+turn before doing anything, and refuses to launch or switch vessels while
+the player is in the middle of a flight with another vessel. While it
+waits for an alarm the probe is parked and the turn given up, so the other
+scripts may fly; meanwhile, while the probe is the active vessel and
+nobody holds the turn, time is warped towards the alarm. When the alarm
+goes off it pauses the game; the mission, which is watching, unpauses it,
+removes the alarm and takes the probe back if it may: the turn is free and
+the player is in the space center, the tracking station or on a vessel
+parked or left by a script. If another script is flying, the game is
+unpaused for it and the mission waits for the turn; if the player is busy
+with another vessel, the pause stays and the warnings above repeat. The
+burns are always planned again once the turn is back. Alarms of scripts
+parked waiting for them do not stop a launch. When the mission ends the
+probe, left active in orbit, is recorded as left: the other scripts may
+switch away from it.
+
 A contract already accepted whose probe is in orbit is **resumed** instead
 of launching another probe. Each launched probe is written down against
 its contract (``SatelliteMissionsPort``, keyed by the orbit the contract
@@ -89,6 +106,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import (
     Notice,
     NoticeLevel,
@@ -97,7 +115,7 @@ from ksp_control.application.ports import (
     SatelliteMissionsPort,
     VesselDesignsPort,
 )
-from ksp_control.application.satellite_flight import SatelliteFlightDirector
+from ksp_control.application.satellite_flight import LaunchCancelled, SatelliteFlightDirector
 from ksp_control.domain.constellation import Orbit, format_duration
 from ksp_control.domain.model import GameScene
 from ksp_control.domain.satellite import (
@@ -147,6 +165,15 @@ from ksp_control.domain.tourism import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Game seconds from the lift-off until the probe is in its parking orbit,
+# at the worst (the turn is held meanwhile).
+CLIMB_TIME = 1_800.0
+# Game seconds added to the burns flown at once, for planning and turning.
+TURN_SLACK = 600.0
+# Times the launch window is worked out again after waiting for a parked
+# script's maneuver, before launching anyway.
+MAX_ROOM_TRIES = 5
 
 # Game seconds between now and the earliest launch: the launch itself
 # (loading the flight scene) takes a while.
@@ -275,7 +302,8 @@ class SatelliteMission:
                  designs: VesselDesignsPort | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
-                 missions: SatelliteMissionsPort | None = None) -> None:
+                 missions: SatelliteMissionsPort | None = None,
+                 turn: FlightTurn | None = None) -> None:
         """Create the mission.
 
         Args:
@@ -290,7 +318,10 @@ class SatelliteMission:
             missions: Where each probe is written down against its
                 contract; ``None``: nowhere (resuming then relies on the
                 probe's plane).
+            turn: The flight turn shared with the other scripts; ``None``
+                runs as if alone (waiting for alarms the old way).
         """
+        self._turn = turn
         self._clock = clock
         self._missions = missions
         self._game = game
@@ -337,16 +368,33 @@ class SatelliteMission:
     # ------------------------------------------------------------------ run
 
     def run(self) -> MissionResult:
-        """Fly the mission.
+        """Fly the mission, holding the flight turn (when shared) meanwhile.
 
         Returns:
             The result, once every burn is executed or left with an alarm.
 
         Raises:
             MissionError: When there is no contract to fly, an alarm is in
-                the way, accepting fails, or the burns cannot be planned.
+                the way, accepting fails, the burns cannot be planned, the
+                player is in the middle of another flight, or a stop came
+                while waiting for the turn.
             SatelliteFlightError: When the flight fails.
             GameUnavailableError: When the game stops answering.
+        """
+        if self._turn is not None and not self._turn.take(
+                f"satellite contract ({self._options.craft})", cancelled=lambda: self._stop):
+            raise MissionError("stopped while waiting for the flight turn")
+        try:
+            return self._run()
+        finally:
+            if self._turn is not None:
+                self._turn.release(leave=self._vessel or None)
+
+    def _run(self) -> MissionResult:
+        """Fly the mission (see ``run``).
+
+        Returns:
+            The result.
         """
         options = self._options
         contracts = self._game.read_satellite_contracts()
@@ -357,6 +405,7 @@ class SatelliteMission:
             # new one.
             move, _ = self._judge_moves(contracts, rotation.radius, act=True)
             if move is not None:
+                self._make_room(f"moving {move.moves}", options.alarm_threshold + TURN_SLACK)
                 return self._take_move(move, rotation.radius)
         if contract is None or contract.target is None:
             raise MissionError(_why_no_contract(contracts, options.body))
@@ -365,9 +414,20 @@ class SatelliteMission:
                     f"{contract.reward:,.0f}", target.describe())
         probe = self._probe_for(contract)
         if probe is not None:
+            self._make_room(f"resuming {probe}", options.alarm_threshold + TURN_SLACK)
             return self._resume(contract, probe, rotation.radius)
 
         window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
+        for _ in range(MAX_ROOM_TRIES):
+            # Held from now until the probe parks: the wait for the window,
+            # the climb and the burns near enough to fly at once.
+            wait = (window.ut - rotation.ut) if window is not None else LAUNCH_PREPARATION
+            duration = wait + CLIMB_TIME + options.alarm_threshold
+            if self._turn is None or self._turn.parked_before(rotation.ut + duration) is None:
+                break
+            self._make_room(f"launching {options.craft}", duration)
+            rotation = self._game.body_rotation(options.body)
+            window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
         alarm = self._alarm_in_the_way(rotation.ut, window)
         if alarm is not None:
             raise MissionError(
@@ -386,6 +446,13 @@ class SatelliteMission:
                 raise MissionError(f"the game did not accept the contract (it is {status.value})")
             accepted = True
 
+        if window is not None:
+            # Off the pad: the probe core drains the battery while it waits.
+            try:
+                self._director.wait_off_the_pad(window.ut, cancelled=lambda: self._stop)
+            except LaunchCancelled as error:
+                raise MissionError("stopped before the launch") from error
+        self._check_no_flight()
         name = unique_vessel_name(options.vessel_prefix, self._game.vessel_names(),
                                   self._person_name)
         self._vessel = self._game.launch(options.craft, [], name)
@@ -477,6 +544,7 @@ class SatelliteMission:
         if self._missions is not None:
             self._missions.record(contract_key(contract), probe)
         if self._game.active_vessel() != probe:
+            self._check_no_flight({probe})
             logger.info("Taking command of %s", probe)
             self._game.switch_to(probe)
         orbit = self._orbit()
@@ -750,6 +818,9 @@ class SatelliteMission:
             probe is the active vessel; False when a stop was requested.
         """
         vessel = self._vessel
+        if self._turn is not None:
+            return self._turn.wait_for(vessel, alarm_ut, self._alarm_prefix,
+                                       cancelled=lambda: self._stop)
         logger.info("Waiting for the alarm in %s of game time; play meanwhile (Ctrl+C leaves "
                     "the burns to you)", format_duration(alarm_ut - self._game.ut()))
         last_warning = -math.inf
@@ -871,6 +942,7 @@ class SatelliteMission:
         known = self._missions.delta_v(vessel)
         if known is not None or not measure:
             return known
+        self._check_no_flight({vessel})
         logger.info("Taking command of %s to see how much fuel it has", vessel)
         self._game.switch_to(vessel)
         left = self._game.read_propulsion().delta_v
@@ -941,7 +1013,46 @@ class SatelliteMission:
         if self._options.alarm_margin is None:
             return None
         wait = (window.ut - now) if window is not None else LAUNCH_PREPARATION
-        return alarm_in_the_way(self._game.read_alarms(), wait + self._options.alarm_margin)
+        alarms = self._game.read_alarms()
+        if self._turn is not None:
+            # A parked script's alarm is its business: it waits for the turn.
+            alarms = self._turn.foreign_alarms(alarms)
+        return alarm_in_the_way(alarms, wait + self._options.alarm_margin)
+
+    def _make_room(self, doing: str, duration: float) -> None:
+        """Hold the turn once the job fits before every parked alarm.
+
+        Without a shared turn nothing happens.
+
+        Args:
+            doing: What the mission is about to do.
+            duration: Game seconds it holds the turn, at the worst.
+
+        Raises:
+            MissionError: When a stop was requested while waiting.
+        """
+        if self._turn is not None and not self._turn.make_room(doing, duration,
+                                                               cancelled=lambda: self._stop):
+            raise MissionError("stopped while waiting for the flight turn")
+
+    def _check_no_flight(self, own: set[str] | None = None) -> None:
+        """Refuse to launch or switch while the player flies another vessel.
+
+        Without a shared turn nothing is checked (as before the turn).
+
+        Args:
+            own: The mission's own vessels (the probe being resumed).
+
+        Raises:
+            MissionError: When the active vessel is in the middle of a
+                flight and is neither ours nor parked or left by a script.
+        """
+        if self._turn is None:
+            return
+        busy = self._turn.busy_vessel(own)
+        if busy is not None:
+            raise MissionError(f"{busy} is in flight: finish that flight (or go to the space "
+                               "center) and run the mission again")
 
     def _director_altitude(self) -> float:
         """Altitude of the parking orbit the director flies to.

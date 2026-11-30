@@ -69,6 +69,14 @@ command pod's seat (by its hatch) for the next one. A rescue given up
 does not stop the next one; with none left the flight goes on as a plain
 orbital one.
 
+With a shared flight turn (``FlightTurn``), a rescue burn more than
+``park_after`` away (the second pod's intercept may be hours away) does
+not keep the game for itself: the craft gets a game alarm a few minutes
+before the burn, is recorded as parked and gives the turn up, so the other
+scripts may fly meanwhile. When the alarm comes the turn is taken back
+(see ``application.flight_turn``); a burn whose moment went by meanwhile
+is not flown late (``BurnMissed``): the rescue plans it again.
+
 With a ``ScienceCollector`` (``science_port``), the flight also gathers
 the science within reach at its calm moments: on the launch pad before the
 ignition, during the ascent (the craft's own experiments, started every
@@ -99,14 +107,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-from ksp_control.application.countdown import count_down
+from ksp_control.application.countdown import count_down, wait_off_the_pad
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import (
     GameUnavailableError,
+    HatchBookPort,
     RescuePort,
     SciencePort,
     TourismGamePort,
 )
-from ksp_control.application.rescue_operation import RescueOperation, RescuePlan
+from ksp_control.application.rescue_operation import BurnMissed, RescueOperation, RescuePlan
 from ksp_control.application.science_collection import Moment, ScienceCollector
 from ksp_control.domain.satellite import PlannedBurn
 from ksp_control.domain.science import MIN_SCIENCE, ScienceResult
@@ -152,6 +162,15 @@ BRAKING_RESERVE = 30.0
 # after a rescue the craft is up where the pod was, and coming down from
 # there costs a little more, in m/s.
 RESCUE_DEORBIT_MARGIN = 30.0
+# A rescue burn further away than this, in game seconds, is waited for
+# with the craft parked and the turn given to the other scripts.
+PARK_AFTER = 3_600.0
+# The parked craft's alarm goes off this long before the burn's turn
+# margin, in game seconds: time to take command back and switch to it.
+PARK_ALARM_LEAD = 300.0
+# A burn that starts later than this after its moment, in game seconds,
+# was missed (the turn came back too late) and is planned again.
+MISSED_BURN = 10.0
 # Landing gear goes down under the canopy once slower than this, in m/s:
 # out of the reentry heat and the fast air, long before the ground.
 GEAR_SPEED = 100.0
@@ -302,6 +321,9 @@ class TourismFlightDirector:
         on_countdown: Callable[[float, int], None] | None = None,
         science_port: SciencePort | None = None,
         min_science: float = MIN_SCIENCE,
+        turn: FlightTurn | None = None,
+        park_after: float = PARK_AFTER,
+        hatches: HatchBookPort | None = None,
     ) -> None:
         """Create the director.
 
@@ -322,11 +344,20 @@ class TourismFlightDirector:
                 ``None``: no science.
             min_science: Points a science subject must still pay to be
                 worth a run.
+            turn: The flight turn shared with the other scripts; ``None``
+                keeps the game for this flight all along.
+            park_after: Game seconds to a rescue burn beyond which the
+                craft parks and gives the turn up (with ``turn``).
+            hatches: Where the hatches of the parts seen are, kept between
+                runs for the rescues' EVAs; ``None``: learnt in each run.
         """
+        self._turn = turn
+        self._park_after = park_after
         self._rescue_port = rescue_port
         self._on_countdown = on_countdown
         self._rescuer = (None if rescue_port is None
-                         else RescueOperation(rescue_port, self._execute_planned, sleep, clock))
+                         else RescueOperation(rescue_port, self._execute_planned, sleep, clock,
+                                          hatches=hatches))
         # One collector for the whole run: it remembers the spots tried.
         self._science = (None if science_port is None else ScienceCollector(
             science_port, min_science, sleep, clock,
@@ -428,6 +459,10 @@ class TourismFlightDirector:
             count_down(self._rescue_port, first.window.ut, t.vessel, profile.warp,
                        self._sleep, self._interval, self._on_countdown)
             self._deadline = self._clock() + self._timeout
+            if not self._game.has_control():
+                raise NoControlError(
+                    f"{t.vessel} lost control while waiting on the pad: is its battery flat "
+                    "(a probe core through the night)?")
         # The orbital ascent turns all the way to horizontal.
         if orbital:
             target_apoapsis = (first.parking_altitude if first is not None
@@ -943,6 +978,54 @@ class TourismFlightDirector:
         """
         self._burn(burn.label, burn.ut, burn.delta_v, self._game.read_propulsion(), node=burn)
 
+    def wait_off_the_pad(self, launch_ut: float) -> None:
+        """Wait for a launch window before the craft is launched.
+
+        Called by the campaign before it launches a craft with a launch
+        window, so the craft does not wait for hours on the pad, draining
+        its battery (see ``application.countdown``); the flight's own
+        countdown covers the last minutes.
+
+        Args:
+            launch_ut: Universal time of the lift-off.
+        """
+        if self._rescue_port is None:
+            return
+        wait_off_the_pad(self._rescue_port, launch_ut, self._profile.warp, self._sleep,
+                         self._interval, self._on_countdown)
+
+    def _park_until(self, node: PlannedBurn, start: float) -> None:
+        """Wait for a far burn with the craft parked, then take it back.
+
+        A game alarm is set ``PARK_ALARM_LEAD`` before the burn's turn
+        margin, and the flight turn waits for it without holding the game
+        (``FlightTurn.wait_for``). Back on the craft, the node is set again
+        and aimed at.
+
+        Args:
+            node: The burn.
+            start: Universal time the burn starts.
+
+        Raises:
+            BurnMissed: When the turn came back after the burn's moment.
+        """
+        assert self._turn is not None and self._rescue_port is not None
+        prefix = f"{self._vessel}: "
+        alarm_ut = start - TURN_MARGIN - PARK_ALARM_LEAD
+        self._rescue_port.remove_alarms(prefix)
+        self._rescue_port.set_alarm(alarm_ut, f"{prefix}{node.label}",
+                                    f"{node.describe()}; the ksp-tourism script takes over")
+        self._game.release_controls()
+        self._turn.wait_for(self._vessel, alarm_ut, prefix, warp=self._profile.warp)
+        t = self._read_own()
+        if t.ut > start + MISSED_BURN:
+            self._game.remove_nodes()
+            raise BurnMissed(f"{node.label} was due {t.ut - start:.0f} s ago")
+        # Back on the craft: the node again, and the autopilot on it.
+        self._game.remove_nodes()
+        self._rescue_port.add_maneuver(node)
+        self._game.aim_at_node()
+
     def _burn(self, label: str, ut: float, delta_v: float, propulsion: Propulsion,
               stop: Callable[[FlightTelemetry], bool] | None = None,
               node: PlannedBurn | None = None) -> None:
@@ -981,6 +1064,9 @@ class TourismFlightDirector:
         t = self._read_own()
         logger.info("%s, about %.0f s of burn, starting in %.0f s", what, duration,
                     start - t.ut)
+        if (node is not None and self._turn is not None and self._rescue_port is not None
+                and start - t.ut > self._park_after):
+            self._park_until(node, start)
         self._wait_aligned()
 
         t = self._read_own()

@@ -58,8 +58,10 @@ from ksp_control.adapters.countdown_line import CountdownLine
 from ksp_control.adapters.game.krpc_satellite import KrpcSatelliteGame
 from ksp_control.adapters.interrupt import TwoStepInterrupt
 from ksp_control.adapters.names import person_names
+from ksp_control.adapters.persistence.json_flight_turn import JsonFlightTurn
 from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
 from ksp_control.adapters.persistence.json_vessel_designs import JsonVesselDesigns
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import GameUnavailableError
 from ksp_control.application.satellite_flight import SatelliteFlightDirector, SatelliteFlightError
 from ksp_control.application.satellite_mission import (
@@ -100,6 +102,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--missions", default="data/satellite-missions.json",
                         help="File where the probe launched for each contract is recorded, so "
                              "a later run resumes exactly that probe.")
+    parser.add_argument("--flight-lock", default="data/flight-lock.json",
+                        help="File shared by ksp-tourism, ksp-satellite and ksp-constellation to "
+                             "take turns at the game: one flies while the others wait, and a "
+                             "script waiting for an alarm leaves the game to the others "
+                             "(default: data/flight-lock.json).")
     parser.add_argument("--orbit", type=float, default=80_000.0,
                         help="Altitude of the circular parking orbit in metres; must be above "
                              "70,000 (default: 80,000).")
@@ -220,9 +227,11 @@ def main(argv: list[str] | None = None) -> int:
         max_encounter_laps=args.max_encounter_laps,
         wait=not args.no_wait,
     )
+    turn_port = JsonFlightTurn(Path(args.flight_lock), "ksp-satellite")
     mission = SatelliteMission(game, director, options, person_name=person_names(),
                                designs=JsonVesselDesigns(args.designs),
-                               missions=JsonSatelliteMissions(args.missions))
+                               missions=JsonSatelliteMissions(args.missions),
+                               turn=FlightTurn(turn_port, game))
     try:
         if args.dry_run:
             print(format_preview(mission.preview()))
@@ -255,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         _release(game)
         return 1
     finally:
+        turn_port.close()
         game.close()
 
 

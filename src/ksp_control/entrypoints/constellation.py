@@ -29,10 +29,13 @@ import argparse
 import logging
 import math
 import sys
+from pathlib import Path
 
 from ksp_control.adapters.game.krpc_connection import KrpcEndpoint
 from ksp_control.adapters.game.krpc_constellation import KrpcConstellationGame
 from ksp_control.adapters.names import person_names
+from ksp_control.adapters.persistence.json_flight_turn import JsonFlightTurn
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import GameUnavailableError
 from ksp_control.application.relay_constellation import (
     ConstellationDeployer,
@@ -96,6 +99,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="When an alarm is set, stop instead of waiting for it; run again "
                              "when it rings.")
     parser.add_argument("--no-warp", action="store_true", help="Never use time warp.")
+    parser.add_argument("--flight-lock", default="data/flight-lock.json",
+                        help="File shared by ksp-tourism, ksp-satellite and ksp-constellation to "
+                             "take turns at the game: one flies while the others wait, and a "
+                             "script waiting for an alarm leaves the game to the others "
+                             "(default: data/flight-lock.json).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Show the plan and the next step, and command nothing.")
     parser.add_argument("--report", action="store_true",
@@ -196,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
 
     label = args.body_label or args.body
     game = KrpcConstellationGame(KrpcEndpoint(args.krpc_address, args.krpc_port))
+    turn_port = JsonFlightTurn(Path(args.flight_lock), "ksp-constellation")
     try:
         plan = build_plan(game, args, label)
         options = DeploymentOptions(
@@ -207,7 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             wait=not args.no_wait,
             warp=not args.no_warp,
         )
-        deployer = ConstellationDeployer(game, plan, options, person_names())
+        deployer = ConstellationDeployer(game, plan, options, person_names(),
+                                         turn=FlightTurn(turn_port, game))
         if args.dry_run:
             print(plan.describe())
             for line in deployer.status():
@@ -239,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         _release(game)
         return 1
     finally:
+        turn_port.close()
         game.close()
 
 

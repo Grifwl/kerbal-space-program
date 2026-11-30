@@ -52,6 +52,20 @@ comes:
   on screen and in the log, and does nothing. If the maneuver is missed,
   the plan adapts as explained above.
 
+With a shared flight turn (``FlightTurn``) the deployer holds the turn
+while it works and gives it up during every wait that sets an alarm: the
+vessel it waits for is parked, the other scripts may fly meanwhile, and
+time is warped towards the alarm while one of the constellation's vessels
+is active and nobody holds the turn. When the alarm goes off (pausing the
+game), the deployer unpauses it, removes the alarm and takes the vessel
+back as soon as the turn is free and the player is in the space center,
+the tracking station or on a vessel of ours, parked or left by a script;
+while another script flies, the game is unpaused for it and the deployer
+waits; while the player flies another vessel, the pause stays and the
+warnings repeat. A passage missed meanwhile is handled as above. When the
+run ends on one of our vessels in orbit, that vessel is recorded as left,
+so the other scripts may switch away from it.
+
 Every decision is taken again from the orbits in the game on every step,
 so a run can be stopped at any time and another one (another day, after
 restarting the game) goes on from where things are.
@@ -65,6 +79,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import (
     ConstellationGamePort,
     Direction,
@@ -102,6 +117,10 @@ from ksp_control.domain.model import GameScene
 from ksp_control.domain.tourism import burn_throttle, burn_time
 
 logger = logging.getLogger(__name__)
+
+# Game seconds added to the longest warp between two maneuvers, for the
+# maneuvers themselves, while the turn is held.
+TURN_SLACK = 600.0
 
 # Game seconds the autopilot gets to turn before a timed burn; time warp
 # stops this long before the burn starts.
@@ -289,6 +308,7 @@ class ConstellationDeployer:
         clock: Callable[[], float] = time.monotonic,
         interval: float = 0.2,
         burn_interval: float = 0.05,
+        turn: FlightTurn | None = None,
     ) -> None:
         """Create the deployer.
 
@@ -302,7 +322,10 @@ class ConstellationDeployer:
             interval: Real seconds between readings during coarse burns.
             burn_interval: Real seconds between readings during period
                 trims.
+            turn: The flight turn shared with the other scripts; ``None``
+                runs as if alone.
         """
+        self._turn = turn
         self._game = game
         self._plan = plan
         self._options = options
@@ -336,10 +359,18 @@ class ConstellationDeployer:
                 maneuver.
         """
         logger.info("Constellation plan:\n%s", self._plan.describe())
-        while True:
-            survey = self._survey()
-            if self._step(survey):
-                break
+        if self._turn is not None:
+            # Held through the maneuvers and the short warps between them.
+            self._turn.make_room(f"relay constellation {self._prefix}..",
+                                 self._options.alarm_threshold + TURN_SLACK)
+        try:
+            while True:
+                survey = self._survey()
+                if self._step(survey):
+                    break
+        finally:
+            if self._turn is not None:
+                self._turn.release(leave=self._our_active())
         report = self.report()
         logger.info("Ring complete: %d probes", len(report.probes))
         return report
@@ -1236,6 +1267,8 @@ class ConstellationDeployer:
             DeploymentPaused: When an alarm was set and the options say not
                 to wait.
         """
+        if self._turn is not None:
+            return self._acquire_shared(vessel, label, act_ut, due_ut)
         options = self._options
         alarm_title = f"{self._prefix.rstrip('-')}: "
         alarm_ut = act_ut - options.alarm_lead
@@ -1310,6 +1343,104 @@ class ConstellationDeployer:
                 if not ours:
                     self._warn(f"In {format_duration(wait)}: {label}. Switch to {vessel}")
             self._sleep(options.poll)
+
+    def _acquire_shared(self, vessel: str, label: str, act_ut: float,
+                        due_ut: float | None) -> bool:
+        """``_acquire`` with the shared flight turn.
+
+        A near maneuver, on one of our vessels, is warped to holding the
+        turn. A far one, or one the player is elsewhere for, gets an alarm
+        and is waited for with the vessel parked and the turn given up
+        (``FlightTurn.wait_for``), which also takes the vessel back.
+
+        Args:
+            vessel: Vessel the maneuver is for.
+            label: What the maneuver is, for messages.
+            act_ut: Universal time to take the vessel over.
+            due_ut: Universal time after which the maneuver is missed
+                (``None``: never).
+
+        Returns:
+            True with the vessel active and the turn held; False when the
+            maneuver was missed.
+
+        Raises:
+            DeploymentPaused: When an alarm was set and the options say not
+                to wait.
+        """
+        assert self._turn is not None
+        options = self._options
+        alarm_title = f"{self._prefix.rstrip('-')}: "
+        alarm_ut = act_ut - options.alarm_lead
+        offline = False
+        paused_noted = False
+        while True:
+            try:
+                now = self._game.ut()
+                scene = self._game.scene()
+                active = self._game.active_vessel() if scene is GameScene.FLIGHT else None
+                paused = self._game.paused()
+            except GameUnavailableError as error:
+                if not offline:
+                    logger.warning("The game does not answer (%s): waiting for it", error)
+                    offline = True
+                self._sleep(options.poll)
+                continue
+            if offline:
+                logger.info("The game answers again")
+                offline = False
+            if paused:
+                # Holding the turn: a pause now is the player's.
+                if not paused_noted:
+                    logger.info("The game is paused: unpause it to %s", label)
+                    paused_noted = True
+                self._sleep(options.poll)
+                continue
+            paused_noted = False
+            if due_ut is not None and now > due_ut:
+                self._game.remove_alarms(alarm_title)
+                return False
+            ours = active is not None and self._is_ours(active)
+            if ours and now >= act_ut:
+                self._game.remove_alarms(alarm_title)
+                if active != vessel:
+                    self._game.switch_to(vessel)
+                return True
+            wait = act_ut - now
+            if ours and (wait <= options.alarm_threshold or now >= alarm_ut):
+                if options.warp:
+                    logger.info("Warping %s to %s", format_duration(wait), label)
+                    self._game.warp_to(act_ut)
+                else:
+                    self._sleep(options.poll)
+                continue
+            # A far maneuver, or the player is elsewhere: an alarm, and the
+            # turn goes to the other scripts meanwhile.
+            ring_ut = now
+            if now < alarm_ut:
+                ring_ut = max(alarm_ut, now + 5.0)
+                self._game.remove_alarms(alarm_title)
+                self._game.set_alarm(ring_ut, vessel, f"{alarm_title}{label}",
+                                     f"In {format_duration(act_ut - ring_ut)} the relay "
+                                     f"constellation script will {label}.")
+                logger.info("Alarm set in %s (game time) to %s", format_duration(ring_ut - now),
+                            label)
+                if not options.wait:
+                    raise DeploymentPaused(ring_ut, label)
+            self._turn.wait_for(vessel, ring_ut, alarm_title, is_own=self._is_ours,
+                                warp=options.warp)
+
+    def _our_active(self) -> str | None:
+        """The active vessel, when it is one of the constellation's.
+
+        Returns:
+            Its name, or ``None``.
+        """
+        try:
+            active = self._game.active_vessel()
+        except GameUnavailableError:
+            return None
+        return active if active is not None and self._is_ours(active) else None
 
     def _warn(self, text: str) -> None:
         """Warn the player in red, on screen and in the log, now and then.

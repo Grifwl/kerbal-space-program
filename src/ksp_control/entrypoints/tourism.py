@@ -49,6 +49,7 @@ import argparse
 import logging
 import math
 import sys
+from pathlib import Path
 
 from ksp_control.adapters.countdown_line import CountdownLine
 from ksp_control.adapters.game.krpc_connection import KrpcEndpoint
@@ -56,8 +57,11 @@ from ksp_control.adapters.game.krpc_fleet import KrpcFleet
 from ksp_control.adapters.game.krpc_tourism import KrpcTourismGame
 from ksp_control.adapters.interrupt import TwoStepInterrupt
 from ksp_control.adapters.names import person_names
+from ksp_control.adapters.persistence.json_flight_turn import JsonFlightTurn
+from ksp_control.adapters.persistence.json_hatches import JsonHatchBook
 from ksp_control.adapters.persistence.json_satellite_missions import JsonSatelliteMissions
 from ksp_control.adapters.persistence.json_vessel_designs import JsonVesselDesigns
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import GameUnavailableError
 from ksp_control.application.tourism_flight import FlightError, TourismFlightDirector
 from ksp_control.application.tourism_campaign import (
@@ -154,6 +158,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--designs", default="data/vessel-designs.json",
                         help="File where the craft of each renamed vessel is recorded, so the "
                              "economy monitor adds up the flights of one design.")
+    parser.add_argument("--hatches", default="data/hatches.json",
+                        help="File where the place of each kind of part's hatch is kept, learnt "
+                             "on rescue EVAs, so the craft turns its hatch to the kerbal "
+                             "(default: data/hatches.json).")
+    parser.add_argument("--flight-lock", default="data/flight-lock.json",
+                        help="File shared by ksp-tourism, ksp-satellite and ksp-constellation to "
+                             "take turns at the game: one flies while the others wait, and a "
+                             "script waiting for an alarm leaves the game to the others "
+                             "(default: data/flight-lock.json).")
     parser.add_argument("--alarm-margin", type=float, default=75.0,
                         help="Minutes of game time that must be free of game alarms for a "
                              "flight to start; an orbital flight takes about 60 with the "
@@ -332,10 +345,13 @@ def main(argv: list[str] | None = None) -> int:
         deorbit_periapsis=args.deorbit_periapsis,
         brake_periapsis=args.brake_periapsis or None,
     )
+    turn_port = JsonFlightTurn(Path(args.flight_lock), "ksp-tourism")
+    turn = FlightTurn(turn_port, game)
     director = TourismFlightDirector(game, profile, rescue_port=game,
                                      on_countdown=CountdownLine(),
                                      science_port=None if args.no_science else game,
-                                     min_science=args.min_science)
+                                     min_science=args.min_science, turn=turn,
+                                     hatches=JsonHatchBook(args.hatches))
     options = CampaignOptions(
         craft=args.craft,
         target_funds=args.funds_target if args.funds_target is not None else math.inf,
@@ -357,7 +373,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     campaign = TourismCampaign(game, director.fly, recovery, options, person_name=person_names(),
                                designs=JsonVesselDesigns(args.designs), rescue_port=game,
-                               missions=JsonSatelliteMissions(args.missions))
+                               missions=JsonSatelliteMissions(args.missions), turn=turn,
+                               wait_to_launch=director.wait_off_the_pad)
     try:
         if args.dry_run:
             return _dry_run(game, campaign, options)
@@ -396,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
         _release(game)
         return 1
     finally:
+        turn_port.close()
         game.close()
         recovery.close()
 

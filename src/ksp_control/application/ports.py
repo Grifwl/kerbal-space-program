@@ -16,10 +16,11 @@ from enum import Enum
 
 from ksp_control.domain.constellation import Body, Orbit
 from ksp_control.domain.contract_offers import OfferedContract
+from ksp_control.domain.flight_turn import TurnEntry, TurnState
 from ksp_control.domain.model import GameScene, GameSnapshot, LedgerEvent, ResourceSample
 from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
-from ksp_control.domain.rescue import RescueContract
+from ksp_control.domain.rescue import HatchSpot, RescueContract
 from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract
 from ksp_control.domain.science import ExperimentState, ScienceSpot
 from ksp_control.domain.tourism import (
@@ -231,6 +232,35 @@ class FleetPort(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release any connection held by the adapter."""
+
+
+class HatchBookPort(ABC):
+    """Remembers where the hatch of each kind of part is.
+
+    kRPC tells whether a kerbal is at a hatch, never where the hatch is,
+    so the rescue learns it by watching kerbals at hatches and keeps it
+    here for the next flights.
+    """
+
+    @abstractmethod
+    def spot(self, part: str) -> HatchSpot | None:
+        """Read where the hatch of a kind of part is.
+
+        Args:
+            part: The part's internal name (e.g. "mk1pod.v2").
+
+        Returns:
+            The spot, or ``None`` when it was never seen.
+        """
+
+    @abstractmethod
+    def remember(self, part: str, spot: HatchSpot) -> None:
+        """Keep where the hatch of a kind of part is; never fails.
+
+        Args:
+            part: The part's internal name.
+            spot: Where the game counted a kerbal at its hatch.
+        """
 
 
 class VesselDesignsPort(ABC):
@@ -1055,6 +1085,12 @@ class EvaState:
         on_ladder: Whether the kerbal holds a ladder or a handhold. Floating
             by a hatch, the game offered only to grab it, not to board (seen
             in game): the kerbal boards once it holds on.
+        part_name: The part's internal name (e.g. "mk1pod.v2"), to look
+            its hatch up; empty when unknown.
+        part_x: The part's own x axis, in the kerbal's frame; with
+            ``part_z`` it places a known hatch round ``part_axis``.
+            ``None`` when unknown.
+        part_z: The part's own z axis, in the kerbal's frame.
     """
 
     part_center: tuple[float, float, float]
@@ -1063,6 +1099,23 @@ class EvaState:
     velocity: tuple[float, float, float]
     at_hatch: bool
     on_ladder: bool = False
+    part_name: str = ""
+    part_x: tuple[float, float, float] | None = None
+    part_z: tuple[float, float, float] | None = None
+
+
+@dataclass(frozen=True)
+class HatchSighting:
+    """A kerbal on EVA seen at the hatch of a part, of any vessel.
+
+    Attributes:
+        part: The part's internal name (e.g. "mk1pod.v2").
+        position: The kerbal's position in the part's own frame (y along
+            the part), in metres.
+    """
+
+    part: str
+    position: tuple[float, float, float]
 
 
 class DiscardOutcome(Enum):
@@ -1292,6 +1345,49 @@ class RescuePort(ABC):
         """
 
     @abstractmethod
+    def hatch_sighting(self) -> HatchSighting | None:
+        """Read which part's hatch the active kerbal on EVA is at, and where.
+
+        Returns:
+            The sighting, or ``None`` when the active vessel is not a
+            kerbal at a hatch.
+        """
+
+    @abstractmethod
+    def hatch_part(self, vessel: str) -> str | None:
+        """Name the part a kerbal boarding the vessel would head for.
+
+        The same part ``eva_state`` describes: one with a free seat, a
+        command pod first.
+
+        Args:
+            vessel: The vessel to board (loaded).
+
+        Returns:
+            The part's internal name, or ``None`` without a free seat.
+        """
+
+    @abstractmethod
+    def face_hatch(self, vessel: str, spot: HatchSpot, target: str) -> float | None:
+        """Roll the vessel about its nose until its hatch faces a target.
+
+        Engages the vessel's autopilot (the caller switches the SAS off
+        first and releases the controls afterwards); called again and
+        again while the vessel turns, each call aims anew from where the
+        vessel and the target are.
+
+        Args:
+            vessel: The vessel to turn (the active one).
+            spot: Where the hatch of its boarding part (``hatch_part``) is.
+            target: Name of the vessel the hatch is to face (a pod or a
+                kerbal on EVA).
+
+        Returns:
+            Degrees the vessel still has to roll, or ``None`` when the
+            vessel, its boarding part or the target is not found.
+        """
+
+    @abstractmethod
     def set_jetpack(self, on: bool) -> None:
         """Deploy or stow the jetpack of the active kerbal on EVA.
 
@@ -1346,6 +1442,29 @@ class RescuePort(ABC):
         Returns:
             The title of the command pod with a free seat, or ``None`` when
             none could be freed.
+        """
+
+    @abstractmethod
+    def set_alarm(self, ut: float, title: str, description: str) -> None:
+        """Create a game alarm linked to the active vessel.
+
+        It pauses the game, rings and shows its message.
+
+        Args:
+            ut: Universal time when it goes off.
+            title: Its title.
+            description: Its text.
+        """
+
+    @abstractmethod
+    def remove_alarms(self, title_prefix: str) -> int:
+        """Remove the game alarms whose title starts with a prefix.
+
+        Args:
+            title_prefix: The prefix.
+
+        Returns:
+            How many were removed.
         """
 
     @abstractmethod
@@ -2067,3 +2186,169 @@ class SatelliteGamePort(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release any connection held by the adapter."""
+
+
+class FlightTurnPort(ABC):
+    """The turn shared by the scripts that fly (see ``domain.flight_turn``).
+
+    One instance per process: it stands for that script, and keeps the
+    heartbeat of its entries going while they exist, so the other scripts
+    know it is still alive.
+    """
+
+    @property
+    @abstractmethod
+    def script(self) -> str:
+        """Name of the script this instance stands for."""
+
+    @property
+    @abstractmethod
+    def token(self) -> str:
+        """Identifier of this script's run (its entries carry it)."""
+
+    @abstractmethod
+    def take(self, doing: str) -> TurnEntry | None:
+        """Try to take the turn, without waiting.
+
+        Args:
+            doing: What the script is about to do, for the others' messages.
+
+        A script refused is queued: the turn goes to the scripts in the
+        order they asked.
+
+        Returns:
+            ``None`` when the turn is this script's (also when it already
+            was); otherwise the live entry of the script holding it, or of
+            one queued earlier.
+        """
+
+    @abstractmethod
+    def leave_queue(self) -> None:
+        """Stop waiting for the turn (a wait given up)."""
+
+    @abstractmethod
+    def release(self) -> None:
+        """Give the turn up, if this script holds it."""
+
+    @abstractmethod
+    def park(self, vessel: str, until_ut: float, alarm_prefix: str | None = None) -> None:
+        """Record one of this script's vessels as waiting for its alarm.
+
+        Args:
+            vessel: The vessel, in a stable orbit.
+            until_ut: Universal time of its alarm.
+            alarm_prefix: Start of the titles of the script's alarms.
+        """
+
+    @abstractmethod
+    def unpark(self, vessel: str) -> None:
+        """Forget a parked vessel.
+
+        Args:
+            vessel: Its name.
+        """
+
+    @abstractmethod
+    def leave(self, vessel: str) -> None:
+        """Record a vessel this script is done with, left active in orbit.
+
+        Args:
+            vessel: Its name.
+        """
+
+    @abstractmethod
+    def state(self) -> TurnState:
+        """Read the turn, without the entries of dead scripts."""
+
+    @abstractmethod
+    def forget_left(self, active: str | None) -> None:
+        """Forget the left vessels that are no longer the active one.
+
+        Args:
+            active: The active vessel now (``None`` outside the flight
+                scene).
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Remove this script's entries (its left vessels stay) and stop."""
+
+
+class TurnGamePort(ABC):
+    """What waiting for a turn needs from the game.
+
+    The scene, the active vessel and its situation, switching vessels, the
+    pause (an alarm pauses the game; a script that comes for it unpauses),
+    removing the script's alarms, time warp and messages on screen.
+    """
+
+    @abstractmethod
+    def ut(self) -> float:
+        """Universal time, in seconds."""
+
+    @abstractmethod
+    def scene(self) -> GameScene:
+        """The game scene now."""
+
+    @abstractmethod
+    def active_vessel(self) -> str | None:
+        """Name of the active vessel, ``None`` without one."""
+
+    @abstractmethod
+    def active_situation(self) -> str | None:
+        """Situation of the active vessel ("orbiting", "landed"...).
+
+        Returns:
+            The situation in lower case, ``None`` outside the flight scene.
+        """
+
+    @abstractmethod
+    def switch_to(self, vessel: str) -> None:
+        """Make a vessel the active one (loading the flight scene).
+
+        Args:
+            vessel: Its name.
+        """
+
+    @abstractmethod
+    def paused(self) -> bool:
+        """Whether the game is paused."""
+
+    @abstractmethod
+    def set_paused(self, paused: bool) -> None:
+        """Pause or unpause the game.
+
+        Args:
+            paused: True to pause.
+        """
+
+    @abstractmethod
+    def remove_alarms(self, title_prefix: str) -> int:
+        """Remove the game alarms whose title starts with a prefix.
+
+        Args:
+            title_prefix: The prefix.
+
+        Returns:
+            How many were removed.
+        """
+
+    @abstractmethod
+    def max_rails_warp(self) -> int:
+        """Highest time warp factor the game allows right now."""
+
+    @abstractmethod
+    def set_rails_warp(self, factor: int) -> None:
+        """Set the time warp factor (0: normal time).
+
+        Args:
+            factor: The factor.
+        """
+
+    @abstractmethod
+    def show(self, notice: Notice) -> None:
+        """Show a message on the game screen; never fails.
+
+        Args:
+            notice: The message.
+        """

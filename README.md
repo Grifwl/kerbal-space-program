@@ -516,9 +516,14 @@ the pilot's seat is left for the rescued kerbal. It also flies when there
 are no tourists. Without a rescue, flights take a pilot as usual, whatever
 the craft. The flight:
 
-1. waits on the pad for the launch window, with the countdown on the
-   game screen and in the terminal (as `ksp-satellite`), and climbs on
-   the window's heading to the parking orbit;
+1. waits for the launch window, with the countdown on the game screen and
+   in the terminal (as `ksp-satellite`), and climbs on the window's
+   heading to the parking orbit. A long wait is spent in the space
+   center, before the craft is launched: on the pad its probe core would
+   drain the battery, and solar panels give nothing at night (a craft
+   left on the pad through the night could not lift off). The craft goes
+   to the pad 5 minutes before the window, and checks it still has
+   control before the lift-off;
 2. corrects the plane at the node, burns the intercept at the right
    moment of the parking orbit and matches velocities at the closest
    approach;
@@ -531,7 +536,21 @@ the craft. The flight:
    does). The kerbal lets go of the pod's ladder, deploys the jetpack
    (how each control pushes it is measured first), flies to the side of
    the command pod and round it, close to the hull and at several
-   heights, until the game reports the hatch, and boards. If the kerbal
+   heights, until the game reports the hatch, and boards. kRPC does not
+   tell where a hatch is, only whether a kerbal is at one, so where the
+   game counted the kerbal at a hatch is kept per kind of part in
+   `data/hatches.json` (`--hatches`). The kerbal climbing out of the
+   stranded pod shows that pod's hatch (often the same kind of pod as the
+   craft's), and a kerbal that found a hatch by circling shows that one.
+   Once the craft's hatch is known, the craft rolls about its nose
+   **before the EVA** until the hatch faces the pod (or the kerbal), the
+   SAS holds it there, and the kerbal flies straight to a point 1.5 m in
+   front of the hatch and then in; it only circles the part when it
+   starts behind the hatch, or when no hatch turns up where expected
+   within 20 s (what it then finds replaces the old spot). The craft
+   turns before the EVA rather than during it because, once the kerbal
+   is the vessel being flown, only the SAS is known to hold the craft.
+   If the kerbal
    drifted away, the craft goes to fetch it and the EVA is tried again;
    if that fails too, a message asks you to bring the kerbal aboard by
    hand (jetpack: R; move: WASD, Shift/Ctrl; board: F at the hatch), and
@@ -754,10 +773,14 @@ files.
 1. **Launch window**: the plane of the target orbit passes over the launch
    pad twice per rotation of Kerbin. The craft is launched, renamed
    `Sonda <invented name>` (different from every other vessel,
-   `--vessel-prefix`), and waits on the pad until the pad is under the
-   plane, with a countdown on the game screen and in the terminal. Time
-   warp runs fast at first and slows down as the moment nears, and the
-   last 10 seconds run in normal time. It then climbs on the heading of the plane, corrected
+   `--vessel-prefix`), and waits until the pad is under the plane, with a
+   countdown on the game screen and in the terminal. A long wait is spent
+   in the space center and the probe only goes to the pad 5 minutes
+   before the window, so its probe core does not drain the battery (at
+   night the solar panels give nothing); it checks it still has control
+   before the lift-off. Time warp runs fast at first and slows down as
+   the moment nears, and the last 10 seconds run in normal time. It then
+   climbs on the heading of the plane, corrected
    for the speed Kerbin's rotation already gives it. This saves almost the
    whole plane change (216 m/s for a 5.4 degree orbit from an equatorial
    one). `--no-launch-window` launches east at once.
@@ -864,6 +887,61 @@ at once.
 about 1,200 m/s after the parking orbit. Tested in a simulated game; not
 yet flown in KSP.
 
+## Sharing the game between scripts
+
+`ksp-tourism`, `ksp-satellite` and `ksp-constellation` can run at the
+same time: they take turns at the game through a small shared file,
+`data/flight-lock.json` (`--flight-lock` to use another one).
+
+- **One flies at a time.** A script holds the *turn* while it launches,
+  climbs, burns or does an EVA; the others wait for it ("Waiting for the
+  turn: ksp-tourism: Passatgers v1.5 flight 3"). They queue in the order
+  they asked, so a script that gives the turn up and asks again at once
+  goes to the back. The tourist campaign takes it for each round and gives
+  it up once the vessel is recovered.
+- **Waiting for an alarm frees the game.** When a script has to wait for a
+  far maneuver (a satellite's apsis burn, a constellation's periapsis
+  passage, a rescue craft's intercept of a second pod), it sets its game
+  alarm, records its vessel as **parked** and gives the turn up: the other
+  scripts may launch, switch vessels and burn meanwhile. While nobody
+  holds the turn and its vessel is the active one, it warps time towards
+  the alarm.
+- **The alarm takes the game back.** Script alarms pause the game, ring
+  and show their message, in case you are not watching. The script is,
+  so when its alarm goes off it unpauses the game, removes the alarm and
+  takes command, as long as the turn is free and you are in the space
+  center, the tracking station or on a vessel that is the script's own,
+  parked or left by a script. If another script is in the middle of a
+  flight, the game is unpaused for it and the script waits for the turn.
+  If you are flying another vessel yourself, the pause stays for you and
+  a warning repeats on screen until you switch to the vessel or go to the
+  space center. Either way the maneuver is planned again from the real
+  orbit: a burn whose moment went by is not flown late.
+- **No flight is taken from you.** Before launching or switching vessels,
+  a script checks that the active vessel is not in the middle of a flight
+  (in the air or in space), unless a script parked it or left it in orbit
+  (a satellite or constellation run that ends leaves its vessel active in
+  orbit, recorded as *left*; once you switch to something else that no
+  longer counts).
+- **Parked maneuvers come first.** A script does not start a job that
+  would still hold the turn when another script's parked vessel is due: a
+  tourist round (75 minutes), a rescue flight (its worst case), a satellite
+  launch (the wait for the window, the climb and the near burns) or a
+  constellation run (its maneuvers and the warps between them). It gives
+  the turn up and waits until that script has flown its maneuver and
+  parked again (or finished), warping time towards the alarm while nobody
+  plays (space center, tracking station, or a vessel left by a script).
+  A rescue in that case waits for a later round and the tourists fly
+  alone, with a pilot.
+- **Alarms of waiting scripts are theirs.** The alarm checks before a
+  launch (`--alarm-margin`) ignore the alarms of parked scripts: those
+  scripts take the game back by themselves. The second rescue of a flight
+  (`--max-rescues 2`) is no longer postponed by alarms, since its long
+  wait is parked.
+- **A script that stops blocks nobody.** Each script renews its entries
+  every 5 seconds; an entry not renewed for 30 seconds (a crash, a closed
+  window) is ignored.
+
 ## Architecture
 
 ```
@@ -878,13 +956,16 @@ src/ksp_control/
 │   ├── constellation.py Relay ring plan, resonant orbit, transfers, Kepler
 │   │                    propagation, slots and probe names
 │   ├── satellite.py     Satellite contracts, plane change, transfer, launch window
-│   ├── rescue.py        Rescue contracts, intercept, approach, jetpack guidance
+│   ├── rescue.py        Rescue contracts, intercept, phasing, approach, jetpack,
+│   │                    hatch spots and rolling a hatch to face the kerbal
+│   ├── flight_turn.py   The turn the scripts share: holder, parked and left vessels
 │   └── science.py       Science subjects, situations, what is worth running
 ├── application/         Use cases + ports
 │   ├── ports.py         GameTelemetryPort, EconomyRepositoryPort, FleetPort,
 │   │                    PartTestGamePort, TourismGamePort, ConstellationGamePort,
 │   │                    SatelliteGamePort, RescuePort, SciencePort,
-│   │                    VesselDesignsPort
+│   │                    VesselDesignsPort, FlightTurnPort, TurnGamePort,
+│   │                    HatchBookPort
 │   ├── economy_monitor.py
 │   ├── vessel_recovery.py
 │   ├── part_test_assistant.py
@@ -893,14 +974,18 @@ src/ksp_control/
 │   ├── relay_constellation.py Carrier -> resonant orbit -> release -> one probe per lap
 │   ├── satellite_flight.py    Flies a probe to a parking orbit, executes node burns
 │   ├── satellite_mission.py   Contract -> window -> launch -> burns or nodes + alarms
-│   ├── countdown.py           Launch window countdown with stepped time warp
+│   ├── countdown.py           Launch window countdown with stepped time warp,
+│   │                          off the pad for long waits
+│   ├── flight_turn.py         Take the turn, park for an alarm, take the game back
 │   ├── rescue_operation.py    Rendezvous with a stranded kerbal's pod, EVA, boarding
 │   └── science_collection.py  Experiments that pay, EVAs for science, spots tried
 ├── adapters/
 │   ├── game/            kRPC telemetry, fleet, part tests, tourism, constellation and
 │   │                    satellites; contract text parsing; simulated telemetry
 │   ├── names.py         Invented people's names (Faker) for vessels
-│   ├── persistence/     sqlite_repository.py, json_vessel_designs.py
+│   ├── persistence/     sqlite_repository.py, json_vessel_designs.py,
+│   │                    json_flight_turn.py (the shared turn file),
+│   │                    json_hatches.py (where each part's hatch is)
 │   ├── polling.py       Background loop (driving adapter)
 │   └── web/             Flask API + static dashboard (driving adapter)
 └── entrypoints/         Composition roots (runnable scripts)

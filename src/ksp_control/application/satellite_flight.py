@@ -46,7 +46,7 @@ from collections.abc import Callable
 
 from ksp_control.application.ports import SatelliteGamePort
 from ksp_control.application.countdown import LaunchCancelled as CountdownCancelled
-from ksp_control.application.countdown import count_down
+from ksp_control.application.countdown import count_down, wait_off_the_pad
 from ksp_control.domain.satellite import PlannedBurn
 from ksp_control.domain.tourism import (
     FlightProfile,
@@ -179,6 +179,10 @@ class SatelliteFlightDirector:
 
         if launch_ut is not None and launch_ut > t.ut:
             self._count_down(launch_ut, cancelled)
+            if not self._game.has_control():
+                raise SatelliteFlightError(
+                    f"{t.vessel} lost control while waiting on the pad: is its battery flat "
+                    "(a probe core through the night)?")
 
         self._deadline = self._clock() + self._timeout
         target = profile.orbit_apoapsis
@@ -245,6 +249,27 @@ class SatelliteFlightDirector:
 
         self._game.set_throttle(0.0)
         return self._circularize(t)
+
+    def wait_off_the_pad(self, launch_ut: float,
+                         cancelled: Callable[[], bool] | None = None) -> None:
+        """Wait for a launch window before the probe is launched.
+
+        The probe does not wait for hours on the pad, draining its battery
+        (see ``application.countdown``); ``ascend``'s countdown covers the
+        last minutes.
+
+        Args:
+            launch_ut: Universal time of the lift-off.
+            cancelled: Checked on each reading; True calls the launch off.
+
+        Raises:
+            LaunchCancelled: When ``cancelled`` returned True.
+        """
+        try:
+            wait_off_the_pad(self._game, launch_ut, self._profile.warp, self._sleep,
+                             self._interval, self._on_countdown, cancelled)
+        except CountdownCancelled as error:
+            raise LaunchCancelled(str(error)) from error
 
     def _count_down(self, launch_ut: float, cancelled: Callable[[], bool] | None) -> None:
         """Wait on the pad for the launch window, showing what is left.

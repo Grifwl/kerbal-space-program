@@ -30,6 +30,13 @@ without a pilot by its probe core, picks the kerbal up on its way:
    velocity that brings the kerbal to the side of the seat's part and
    round it (``ring_target``) until the game reports a hatch.
 
+   kRPC does not tell where a part's hatch is, only whether a kerbal is
+   at one. So where the game counted a kerbal at a hatch is remembered,
+   per kind of part (``HatchSpot``, from ``hatch_spot``). With the hatch
+   of the craft's part known, the craft first rolls about its nose until
+   that hatch faces the kerbal (``roof_facing``), and the kerbal flies
+   straight to it (``hatch_point``) instead of searching round the part.
+
 When a flight leaves a passenger seat empty it may take on a second
 rescue (``MAX_RESCUES``). The first kerbal picked up moves to a passenger
 cabin, which frees the command pod's seat by the hatch, and the craft goes
@@ -858,6 +865,148 @@ def eva_velocity(offset: Vector, max_speed: float = 1.2, gain: float = 0.4) -> V
     if distance < 1e-6:
         return (0.0, 0.0, 0.0)
     return _scale(_unit(offset), min(max_speed, gain * distance))
+
+
+@dataclass(frozen=True)
+class HatchSpot:
+    """Where the game counts a kerbal at the hatch of a kind of part.
+
+    Measured in the part's own frame, whose y axis runs along the part:
+    the kerbal's position when the game reported it at the hatch, as an
+    angle round that axis, a height along it and a distance from it.
+
+    Attributes:
+        azimuth: Angle round the part's axis, from its x axis towards its
+            z axis, in radians.
+        height: Offset along the axis from the part's origin, in metres.
+        distance: Distance from the axis, in metres.
+    """
+
+    azimuth: float
+    height: float
+    distance: float
+
+
+def hatch_spot(position: Vector) -> HatchSpot:
+    """The hatch spot of a kerbal seen at a part's hatch.
+
+    Args:
+        position: The kerbal's position in the part's own frame (y along
+            the part), in metres.
+
+    Returns:
+        The spot.
+    """
+    x, y, z = position
+    return HatchSpot(azimuth=math.atan2(z, x), height=y, distance=math.hypot(x, z))
+
+
+def same_hatch(a: HatchSpot, b: HatchSpot, angle: float = math.radians(20.0),
+               height: float = 0.25) -> bool:
+    """Whether two hatch spots are at the same hatch.
+
+    The game counts a kerbal at a hatch anywhere within some reach of it,
+    so a kerbal coming in sees it a little to one side, or further out,
+    than one that came round the part: those are the same hatch, and a
+    spot that works is kept rather than rewritten at every boarding. The
+    distance out is left out of the comparison for that reason.
+
+    Args:
+        a: One spot.
+        b: The other.
+        angle: Largest azimuth difference, in radians.
+        height: Largest height difference, in metres.
+
+    Returns:
+        True when they agree.
+    """
+    turn = abs(math.atan2(math.sin(a.azimuth - b.azimuth), math.cos(a.azimuth - b.azimuth)))
+    return turn <= angle and abs(a.height - b.height) <= height
+
+
+def hatch_direction(spot: HatchSpot, x_axis: Vector, z_axis: Vector) -> Vector:
+    """The direction from a part's axis out to its hatch.
+
+    Args:
+        spot: The part's hatch spot.
+        x_axis: The part's x axis, in the frame wanted.
+        z_axis: The part's z axis, in the same frame.
+
+    Returns:
+        A unit vector in that frame, square to the part's axis.
+    """
+    return _unit(_add(_scale(x_axis, math.cos(spot.azimuth)),
+                      _scale(z_axis, math.sin(spot.azimuth))))
+
+
+def hatch_point(center: Vector, axis: Vector, direction: Vector, spot: HatchSpot,
+                stand_off: float = 0.0) -> Vector:
+    """A point in front of a part's hatch.
+
+    With ``stand_off`` 0 it is where the game counts the kerbal at the
+    hatch; further out, a point on the line straight out of the hatch,
+    from which the kerbal flies in without brushing the part's side.
+
+    Args:
+        center: The part's origin, relative to the kerbal.
+        axis: The part's axis (unit vector).
+        direction: From the axis out to the hatch (``hatch_direction``).
+        spot: The part's hatch spot.
+        stand_off: Extra distance out from the hatch, in metres.
+
+    Returns:
+        The point, relative to the kerbal, in the frame of the inputs.
+    """
+    return _add(_add(center, _scale(_unit(axis), spot.height)),
+                _scale(direction, spot.distance + stand_off))
+
+
+def facing_angle(nose: Vector, hatch: Vector, target: Vector) -> float:
+    """How far a craft must roll about its nose for a hatch to face a target.
+
+    Args:
+        nose: The craft's nose (unit vector).
+        hatch: Direction from the craft out to its hatch.
+        target: Direction from the craft to the target.
+
+    Returns:
+        The signed angle from the hatch to the target round the nose, in
+        radians, in (-pi, pi]; 0 when the target lies along the nose.
+    """
+    flat_hatch = _sub(hatch, _scale(nose, _dot(hatch, nose)))
+    flat_target = _sub(target, _scale(nose, _dot(target, nose)))
+    if _norm(flat_hatch) < 1e-9 or _norm(flat_target) < 1e-9:
+        return 0.0
+    return _angle_about(flat_target, flat_hatch, nose)
+
+
+def roof_facing(nose: Vector, roof: Vector, hatch: Vector, target: Vector) -> Vector:
+    """Where a craft's roof must point for its hatch to face a target.
+
+    The craft keeps its nose where it is and only rolls about it: the roof
+    turns by the angle that brings the hatch round to the target's side
+    (``facing_angle``). Only rolling keeps the move small and leaves the
+    craft where the close-in left it; a target off to one end of the
+    craft still sees the hatch turned its way.
+
+    The rotation is worked out with the same cross product as the angle,
+    so the result holds in left-handed frames (the game's) as well.
+
+    Args:
+        nose: The craft's nose (unit vector).
+        roof: The craft's roof (dorsal) direction now.
+        hatch: Direction from the craft out to its hatch.
+        target: Direction from the craft to the target.
+
+    Returns:
+        The roof direction wanted, in the frame of the inputs.
+    """
+    angle = facing_angle(nose, hatch, target)
+    axis = _unit(nose)
+    # Rodrigues' rotation of the roof by ``angle`` about the nose.
+    return _add(_add(_scale(roof, math.cos(angle)),
+                     _scale(_cross(axis, roof), math.sin(angle))),
+                _scale(axis, _dot(axis, roof) * (1.0 - math.cos(angle))))
 
 
 # ------------------------------------------------------------------ helpers

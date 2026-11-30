@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 import pytest
 
 from ksp_control.adapters.game.satellite_text import parse_orbit_text
+from ksp_control.adapters.persistence.json_flight_turn import MemoryFlightTurn, MemoryTurnBoard
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.ports import Notice, SatelliteGamePort
 from ksp_control.application.satellite_flight import LaunchCancelled, SatelliteFlightDirector
 from ksp_control.application.satellite_mission import (
@@ -315,7 +317,9 @@ class FakeGame(SatelliteGamePort):
     def ut(self) -> float: return self.now
 
     def body_rotation(self, body: str) -> BodyRotation:
-        return BodyRotation(self.now, 1.0, 2 * math.pi / SIDEREAL_DAY, RADIUS, MU)
+        # The planet turns: its angle at ``now``, from 1 rad at UT 1,000.
+        speed = 2 * math.pi / SIDEREAL_DAY
+        return BodyRotation(self.now, 1.0 + speed * (self.now - 1_000.0), speed, RADIUS, MU)
 
     def launch(self, craft: str, crew: list[str], name: str | None = None) -> str:
         self.launched.append(name)
@@ -375,6 +379,20 @@ class FakeGame(SatelliteGamePort):
 
     def show(self, notice: Notice) -> None: self.notices.append(notice)
 
+    # What the shared flight turn needs besides.
+    unpauses: int = 0
+
+    def set_paused(self, paused: bool) -> None:
+        if not paused and self.pause_polls > 0:
+            self.unpauses += 1
+            self.pause_polls = 0
+
+    def active_situation(self) -> str | None:
+        return "orbiting" if self.active_vessel() is not None else None
+
+    def max_rails_warp(self) -> int: return 7
+    def set_rails_warp(self, factor: int) -> None: pass
+
     # Flight controls the mission never uses directly (the director does).
     def read_flight(self): raise NotImplementedError
     def read_engines(self): raise NotImplementedError
@@ -388,8 +406,6 @@ class FakeGame(SatelliteGamePort):
     def warp_to(self, ut): raise NotImplementedError
     def jettison_fairings(self): raise NotImplementedError
     def deploy_equipment(self): raise NotImplementedError
-    def max_rails_warp(self): raise NotImplementedError
-    def set_rails_warp(self, factor): raise NotImplementedError
     def show_countdown(self, text): raise NotImplementedError
     def node_remaining_dv(self): raise NotImplementedError
     def aim_at_node(self): raise NotImplementedError
@@ -408,6 +424,12 @@ class FakeDirector:
         self.parking = (parking_inclination, parking_node)
         self.ascents: list[tuple[float, float | None]] = []
         self.burns: list[PlannedBurn] = []
+        # The universal times waited for off the pad, and the time then.
+        self.off_pad: list[tuple[float, float]] = []
+
+    def wait_off_the_pad(self, launch_ut: float, cancelled=None) -> None:
+        self.game.now = max(self.game.now, launch_ut - 300.0)
+        self.off_pad.append((launch_ut, self.game.now))
 
     def ascend(self, heading: float, launch_ut: float | None = None, cancelled=None) -> None:
         self.ascents.append((heading, launch_ut))
@@ -437,13 +459,14 @@ class MemoryMissions:
 
 
 def mission(game: FakeGame, director: FakeDirector | None = None, player=None,
-            missions: MemoryMissions | None = None,
+            missions: MemoryMissions | None = None, board: MemoryTurnBoard | None = None,
             **options) -> tuple[SatelliteMission, FakeDirector]:
     """Build a mission over the fakes.
 
     While the mission waits for an alarm, each of its sleeps lets ten
     minutes of game time pass (the player plays, warping) and then calls
-    ``player(game)``, which may move the player around.
+    ``player(game)``, which may move the player around. With a ``board``
+    the mission shares a flight turn on it.
     """
     director = director or FakeDirector(game)
     clock = {"t": 0.0}
@@ -454,10 +477,79 @@ def mission(game: FakeGame, director: FakeDirector | None = None, player=None,
         if player is not None:
             player(game)
 
+    turn = None
+    if board is not None:
+        turn = FlightTurn(MemoryFlightTurn(board, "ksp-satellite"), game, sleep=sleep,
+                          clock=lambda: clock["t"], poll=1.0)
     built = SatelliteMission(game, director, MissionOptions(craft="Sonda v1", **options),
                              person_name=lambda: "Jane Roe", sleep=sleep,
-                             clock=lambda: clock["t"], missions=missions)
+                             clock=lambda: clock["t"], missions=missions, turn=turn)
     return built, director
+
+
+# ------------------------------------------------------- the shared turn
+
+
+def _alarm_pauses(sim: FakeGame) -> None:
+    """A stock alarm goes off once: the game stays paused until unpaused."""
+    fired = sim.__dict__.setdefault("fired", set())
+    for ut, title in sim.set_alarms:
+        if sim.now >= ut and (ut, title) not in fired:
+            fired.add((ut, title))
+            sim.pause_polls = 10_000
+
+
+def test_with_the_turn_the_mission_unpauses_its_own_alarm_and_burns():
+    game = FakeGame([contract("c1", ContractStatus.ACTIVE, 1)])
+    board = MemoryTurnBoard()
+    run, director = mission(game, player=_alarm_pauses, board=board)
+    result = run.run()
+    assert result.executed[-1].label == RAISE_PERIAPSIS
+    # Each alarm paused the game once; the mission unpaused each one.
+    assert game.unpauses == len(game.fired) >= 1 and game.set_alarms == []
+    # Done: the turn is free, the probe left active in orbit for the others.
+    assert board.state.holder is None and board.state.left == ("Sonda Jane Roe",)
+
+
+def test_while_another_script_flies_the_mission_waits_for_the_turn():
+    game = FakeGame([contract("c1", ContractStatus.ACTIVE, 1)])
+    board = MemoryTurnBoard()
+    tourism = MemoryFlightTurn(board, "ksp-tourism")
+    tourism.take("flight 7")
+    flights = {"waited": 0, "during_alarm": False}
+
+    def others(sim: FakeGame) -> None:
+        # The tourist flight ends after a while; later, while the probe
+        # waits for its alarm, another one starts and is still flying when
+        # the alarm pauses the game.
+        holder = board.state.holder
+        if holder is not None and holder.script == "ksp-tourism":
+            flights["waited"] += 1
+            if flights["waited"] > 3 and not sim.set_alarms and not flights["during_alarm"]:
+                tourism.release()
+            elif sim.unpauses and flights["during_alarm"]:
+                tourism.release()
+                sim.current_scene, sim.active = GameScene.SPACE_CENTER, None
+        elif sim.set_alarms and not flights["during_alarm"] and holder is None:
+            assert tourism.take("flight 8") is None
+            sim.active = "Cruise Bob"
+            flights["during_alarm"] = True
+        _alarm_pauses(sim)
+
+    run, director = mission(game, player=others, board=board)
+    result = run.run()
+    assert flights["waited"] > 3 and flights["during_alarm"]
+    assert game.switches == ["Sonda Jane Roe"]       # taken back from the space center
+    assert result.executed[-1].label == RAISE_PERIAPSIS
+
+
+def test_with_the_turn_no_launch_while_the_player_flies_another_vessel():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)],
+                    active="Some other rocket")
+    run, director = mission(game, board=MemoryTurnBoard())
+    with pytest.raises(MissionError, match="Some other rocket is in flight"):
+        run.run()
+    assert game.launched == []
 
 
 def test_mission_accepts_launches_and_leaves_the_far_burn_with_an_alarm():
@@ -468,6 +560,9 @@ def test_mission_accepts_launches_and_leaves_the_far_burn_with_an_alarm():
     assert game.launched == ["Sonda Jane Roe"] and result.vessel == "Sonda Jane Roe"
     heading, launch_ut = director.ascents[0]
     assert launch_ut is not None and abs(heading - 90.0) > 5.0
+    # The probe only went to the pad a few minutes before its window.
+    (window_ut, launched_at), = director.off_pad
+    assert window_ut == pytest.approx(launch_ut, abs=600.0)
     assert [b.label for b in result.executed] == [PLANE_CHANGE, RAISE_APOAPSIS]
     assert [b.label for b in result.scheduled] == [RAISE_PERIAPSIS]
     # The node stays in the game, with its alarm before the burn.
@@ -1189,3 +1284,23 @@ def test_offer_cleanup_judges_types_and_moves():
         "relay", "gone"]
     assert OfferCleanup((PART_TEST_TYPE,)).to_decline(offers)[0].contract_id == "pt"
     assert not OfferCleanup().active and OfferCleanup().to_decline(offers) == []
+
+
+def test_with_the_turn_a_launch_waits_for_a_parked_maneuver_due_before_the_probe_parks():
+    game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)],
+                    current_scene=GameScene.SPACE_CENTER)
+    board = MemoryTurnBoard()
+    other = MemoryFlightTurn(board, "ksp-constellation")
+    other.park("CA-40-Muna-01", game.now + 1_200.0, "CA-40-Muna: ")
+
+    def constellation(sim: FakeGame) -> None:
+        if board.state.parked and sim.now >= board.state.parked[0].until_ut:
+            other.unpark("CA-40-Muna-01")            # its maneuver, flown
+
+    run, director = mission(game, player=constellation, board=board, wait=False)
+    result = run.run()
+    assert game.launched == ["Sonda Jane Roe"] and result.executed
+    # It only went to the pad (and only then the window was worked out)
+    # after the constellation's maneuver.
+    (window_ut, went_at), = director.off_pad
+    assert went_at > 1_000.0 + 1_200.0

@@ -245,56 +245,6 @@ class KrpcSatelliteGame(KrpcTourismGame, SatelliteGamePort):
 
         return self._call(read)
 
-    def set_alarm(self, ut: float, title: str, description: str) -> None:
-        """Create a game alarm linked to the active vessel.
-
-        Args:
-            ut: Universal time when it goes off.
-            title: Its title.
-            description: Its text.
-        """
-        def act(conn: Any) -> None:
-            space_center = conn.space_center
-            seconds = max(1.0, float(ut) - float(space_center.ut))
-            alarm = space_center.AlarmManager.add_vessel_alarm(
-                seconds, space_center.active_vessel, title, description)
-            # Pause the game, ring and show the message: the player may not
-            # be watching. Each setting is tried on its own, so one the game
-            # refuses does not lose the others (nor the alarm).
-            settings = (
-                ("warp_action", space_center.AlarmWarpAction.pause_game),
-                ("play_sound", True),
-                ("message_action", space_center.AlarmMessageAction.message),
-            )
-            for name, value in settings:
-                try:
-                    setattr(alarm, name, value)
-                except RECOVERABLE_ERRORS as error:
-                    if is_connection_problem(error):
-                        raise
-                    logger.debug("Alarm setting %s refused: %s", name, error)
-
-        self._call(act)
-
-    def remove_alarms(self, title_prefix: str) -> int:
-        """Delete the game alarms whose titles start with a text.
-
-        Args:
-            title_prefix: Start of the titles.
-
-        Returns:
-            How many were deleted.
-        """
-        def act(conn: Any) -> int:
-            removed = 0
-            for alarm in conn.space_center.alarm_manager.alarms:
-                if str(alarm.title).startswith(title_prefix):
-                    alarm.remove()
-                    removed += 1
-            return removed
-
-        return int(self._call(act))
-
 
 def _notes(parameter: Any) -> str | None:
     """Read the notes of a contract objective.

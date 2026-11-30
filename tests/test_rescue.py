@@ -12,17 +12,23 @@ from ksp_control.application.ports import (
     DiscardOutcome,
     EvaState,
     GameUnavailableError,
+    HatchSighting,
     Notice,
     RelativeState,
 )
+from ksp_control.adapters.persistence.json_flight_turn import MemoryFlightTurn, MemoryTurnBoard
+from ksp_control.application.flight_turn import FlightTurn
 from ksp_control.application.rescue_operation import (
     EVA_CLEARANCE,
+    BurnMissed,
+    MemoryHatchBook,
     RescueOperation,
     RescuePlan,
 )
 from ksp_control.application.tourism_campaign import (
     PROBE_CORE,
     CampaignError,
+    StopReason,
     CampaignOptions,
     TourismCampaign,
 )
@@ -35,6 +41,7 @@ from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.rescue import (
     INTERCEPT,
     MATCH_VELOCITY,
+    HatchSpot,
     RescueContract,
     ASCENT_DOWNRANGE,
     ASCENT_TIME,
@@ -48,6 +55,10 @@ from ksp_control.domain.rescue import (
     choose_rescues,
     closest_approach,
     estimate_rescue_time,
+    facing_angle,
+    hatch_direction,
+    hatch_point,
+    hatch_spot,
     is_low_orbit,
     intercept_wait,
     kerbal_in,
@@ -59,6 +70,7 @@ from ksp_control.domain.rescue import (
     plan_phasing,
     rescue_order,
     ring_target,
+    roof_facing,
     solve_translation,
     synodic_period,
     true_longitude,
@@ -71,6 +83,8 @@ from ksp_control.domain.tourism import (
     Mission,
     Propulsion,
 )
+from ksp_control.domain.model import GameScene
+from tests.test_flight_turn import TurnGame, turn_for
 from tests.test_tourism import ORBIT, SUBORBITAL, FakeGame, FakeRecovery, contract
 
 MU = 3.5316e12
@@ -281,6 +295,14 @@ class RescueSim:
         self.spin = 0.03                      # rad/s left by the close-in
         self.holding = False
         self.grabs = 0
+        # The craft's roll about its axis (the part's y), in radians: it
+        # turns the part, hence the hatch, round the axis.
+        self.roll = 0.0
+        self.face_calls = 0
+        # What the kerbal climbing out of the pod shows of the pod's hatch
+        # (as ``hatch_sighting`` reads it), until the jetpack moves it.
+        self.exit_sighting: HatchSighting | None = None
+        self.at_pod_hatch = False
 
     # The flight's burn routine.
     def execute(self, burn: PlannedBurn) -> None:
@@ -331,17 +353,59 @@ class RescueSim:
         if self.eva_refused:
             raise GameUnavailableError("every hatch is obstructed")
         self.eva = True
+        self.at_pod_hatch = True
         return kerbal
+
+    PART = "mk1pod.v2"
+
+    def _part_axes(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        # The part's x and z axes in the sim's frame, turned by the roll.
+        return ((math.cos(self.roll), 0.0, math.sin(self.roll)),
+                (-math.sin(self.roll), 0.0, math.cos(self.roll)))
+
+    def true_spot(self) -> HatchSpot:
+        # The hatch where the game counts the kerbal, in the part's frame.
+        x, y, z = self._hatch_at(0.0)
+        return hatch_spot((x, y, z))
+
+    def hatch_sighting(self) -> HatchSighting | None:
+        if not self.eva:
+            return None
+        if self.at_pod_hatch:
+            return self.exit_sighting
+        if math.dist(self.kerbal, self._hatch()) >= self.HATCH_REACH:
+            return None
+        x_axis, z_axis = self._part_axes()
+        k = self.kerbal
+        return HatchSighting(self.PART, (sum(a * b for a, b in zip(k, x_axis)), k[1],
+                                         sum(a * b for a, b in zip(k, z_axis))))
+
+    def hatch_part(self, vessel: str) -> str: return self.PART
+
+    def face_hatch(self, vessel: str, spot: HatchSpot, target: str) -> float:
+        # Rolls the craft, at most 0.3 rad per order, until the hatch (as
+        # the spot says it is) points at the kerbal (or its pod, where it
+        # is before the EVA).
+        self.face_calls += 1
+        wanted = math.atan2(self.kerbal[2], self.kerbal[0])
+        left = math.remainder(wanted - (spot.azimuth + self.roll), 2.0 * math.pi)
+        step = max(-0.3, min(0.3, left))
+        self.roll += step
+        self.spin = 0.001 if abs(left - step) < 1e-9 else 0.05
+        return math.degrees(abs(left - step))
 
     HATCH_HEIGHT = 0.0
     # How near the hatch the kerbal must get for the game to count it.
     HATCH_REACH = 0.5
 
-    def _hatch(self) -> tuple[float, float, float]:
+    def _hatch_at(self, roll: float) -> tuple[float, float, float]:
         # On the ring the kerbal circles: the part's side plus the clearance.
         ring = 0.6 + EVA_CLEARANCE
-        return (ring * math.sin(self.HATCH_ANGLE), self.HATCH_HEIGHT,
-                -ring * math.cos(self.HATCH_ANGLE))
+        angle = self.HATCH_ANGLE - math.pi / 2.0 + roll
+        return (ring * math.cos(angle), self.HATCH_HEIGHT, ring * math.sin(angle))
+
+    def _hatch(self) -> tuple[float, float, float]:
+        return self._hatch_at(self.roll)
 
     # Whether the game counts the kerbal at the hatch only while it holds on
     # (as seen in game: floating there, it offered to grab, not to board).
@@ -353,10 +417,12 @@ class RescueSim:
         if not self.eva:
             return None
         near = math.dist(self.kerbal, self._hatch()) < self.HATCH_REACH
+        x_axis, z_axis = self._part_axes()
         return EvaState(part_center=tuple(-c for c in self.kerbal), part_axis=(0.0, 1.0, 0.0),
                         part_radius=0.6, velocity=tuple(self.kerbal_speed),
                         at_hatch=near and (self.holding or not self.HATCH_NEEDS_HOLD),
-                        on_ladder=self.holding)
+                        on_ladder=self.holding, part_name=self.PART, part_x=x_axis,
+                        part_z=z_axis)
 
     def grab_ladder(self) -> bool:
         self.grabs += 1
@@ -384,6 +450,8 @@ class RescueSim:
     def set_rcs(self, on: bool) -> None: self.rcs.append(on)
     def translate(self, right: float, forward: float, up: float) -> None:
         self.inputs = (right, forward, up)
+        if any(self.inputs):
+            self.at_pod_hatch = False
 
     def board(self) -> None:
         self.eva = False
@@ -403,7 +471,7 @@ class RescueSim:
     def show(self, notice: Notice) -> None: self.notices.append(notice)
 
 
-def _operation(sim: RescueSim) -> RescueOperation:
+def _operation(sim: RescueSim, hatches: MemoryHatchBook | None = None) -> RescueOperation:
     clock = {"t": 0.0}
 
     def sleep(seconds: float) -> None:
@@ -411,7 +479,7 @@ def _operation(sim: RescueSim) -> RescueOperation:
         sim.sleep(seconds)
 
     return RescueOperation(sim, sim.execute, sleep=sleep, clock=lambda: clock["t"],
-                           interval=0.1)
+                           interval=0.1, hatches=hatches)
 
 
 PLAN = RescuePlan("r1", "Samlin Kerman", "Samlin's Pod", 60_000.0, 85_000.0, None, 40_000.0)
@@ -501,6 +569,107 @@ def test_the_first_rescued_kerbal_moves_to_a_passenger_cabin(caplog):
     assert "No passenger cabin" in caplog.text
 
 
+def test_a_hatch_spot_leads_back_to_where_the_kerbal_was_seen():
+    seen = (0.3, 0.2, -0.8)
+    spot = hatch_spot(seen)
+    direction = hatch_direction(spot, (1.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+    assert hatch_point((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), direction, spot) == pytest.approx(seen)
+    # Further out, on the line straight out of the hatch.
+    out = hatch_point((0.0, 0.0, 0.0), (0.0, 1.0, 0.0), direction, spot, 1.5)
+    assert math.hypot(out[0], out[2]) == pytest.approx(spot.distance + 1.5)
+
+
+def test_rolling_about_the_nose_turns_the_hatch_to_the_target():
+    nose, roof = (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)
+    # The hatch on the right, the target on the belly side: a quarter turn.
+    assert math.degrees(abs(facing_angle(nose, (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)))) == \
+        pytest.approx(90.0)
+    assert roof_facing(nose, roof, (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)) == \
+        pytest.approx((1.0, 0.0, 0.0))
+    # Any case: the roll keeps the angle between roof and hatch, so the
+    # new roof stands to the target as the roof stood to the hatch.
+    hatch, target = (0.6, 0.1, 0.8), (-0.3, 4.0, -0.9)
+    up = roof_facing(nose, roof, hatch, target)
+    assert facing_angle(nose, up, target) == pytest.approx(facing_angle(nose, roof, hatch))
+    assert up[1] == pytest.approx(0.0)
+
+
+def _faces_the_pod(sim: RescueSim) -> bool:
+    # The hatch's azimuth points where the pod was (the kerbal's start).
+    hatch = sim.true_spot().azimuth + sim.roll
+    return abs(math.remainder(hatch - math.atan2(-20.0, 0.0), 2.0 * math.pi)) < 0.1
+
+
+def test_with_the_hatch_known_the_craft_turns_it_to_the_kerbal_who_flies_straight_in(caplog):
+    caplog.set_level("INFO")
+    sim = _sim()
+    sim.GRAB_RANGE = 0.0                       # no handhold to catch on the way
+    book = MemoryHatchBook({RescueSim.PART: sim.true_spot()})
+    assert _operation(sim, book).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    assert "Samlin Kerman" in sim.home_crew and not sim.notices
+    assert sim.face_calls > 0 and _faces_the_pod(sim)
+    assert "turns its hatch towards Samlin's Pod" in caplog.text
+    assert "in front of the hatch" in caplog.text
+    assert "no hatch found round" not in caplog.text
+    # Autopilot first with the SAS off, then the SAS holds the craft.
+    assert sim.sas == [False, True, False]
+
+
+def test_a_kerbal_out_of_a_pod_of_the_same_kind_shows_where_the_hatch_is(caplog):
+    caplog.set_level("INFO")
+    sim = _sim()
+    sim.GRAB_RANGE = 0.0
+    sim.exit_sighting = HatchSighting(RescueSim.PART, sim._hatch_at(0.0))
+    book = MemoryHatchBook()
+    assert _operation(sim, book).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    assert "Samlin Kerman" in sim.home_crew and not sim.notices
+    assert book.spot(RescueSim.PART) == pytest.approx(sim.true_spot())
+    # Learnt only once out: the craft turned then, to the kerbal.
+    assert "is not known yet" in caplog.text
+    assert "turns its hatch towards Samlin Kerman" in caplog.text
+    assert sim.face_calls > 0 and _faces_the_pod(sim)
+
+
+def test_a_hatch_found_by_circling_is_remembered():
+    sim = _sim()
+    book = MemoryHatchBook()
+    assert _operation(sim, book).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    spot = book.spot(RescueSim.PART)
+    assert spot is not None
+    assert abs(math.remainder(spot.azimuth - sim.true_spot().azimuth, 2.0 * math.pi)) < 0.6
+    assert sim.face_calls == 0
+
+
+def test_a_hatch_not_where_expected_is_searched_for_and_corrected(caplog):
+    caplog.set_level("INFO")
+    sim = _sim()
+    sim.GRAB_RANGE = 0.0
+    true = sim.true_spot()
+    wrong = HatchSpot(true.azimuth + 2.0, true.height, true.distance)
+    book = MemoryHatchBook({RescueSim.PART: wrong})
+    assert _operation(sim, book).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    assert "Samlin Kerman" in sim.home_crew and not sim.notices
+    assert "no hatch where it was expected" in caplog.text
+    corrected = book.spot(RescueSim.PART)
+    # Seen where the game first counted the kerbal: at the edge of its reach.
+    assert abs(math.remainder(corrected.azimuth - true.azimuth, 2.0 * math.pi)) < 0.7
+
+
+def test_the_hatch_book_keeps_its_spots_in_a_file(tmp_path):
+    from ksp_control.adapters.persistence.json_hatches import JsonHatchBook
+
+    path = tmp_path / "data" / "hatches.json"
+    spot = HatchSpot(azimuth=-1.2, height=0.15, distance=0.85)
+    JsonHatchBook(path).remember("mk1pod.v2", spot)
+    again = JsonHatchBook(path).spot("mk1pod.v2")
+    assert again is not None
+    assert (again.azimuth, again.height, again.distance) == pytest.approx(
+        (spot.azimuth, spot.height, spot.distance), abs=1e-3)
+    assert JsonHatchBook(path).spot("mk2LanderCabin") is None
+    path.write_text("{broken", encoding="utf-8")
+    assert JsonHatchBook(path).spot("mk1pod.v2") is None
+
+
 def test_a_refused_eva_falls_back_to_the_player():
     sim = _sim()
     sim.eva_refused = True
@@ -584,14 +753,15 @@ class RescueFlight:
                             rescued=tuple(r.kerbal for r in rescues))
 
 
-def _rescue_campaign(game: RescueGame, flight: RescueFlight | None = None, **options):
+def _rescue_campaign(game: RescueGame, flight: RescueFlight | None = None,
+                     turn: FlightTurn | None = None, **options):
     recovery = FakeRecovery(game, ["Passatgers v1.1"])
     fly = flight or RescueFlight(game)
     options.setdefault("max_flights", 1)
     campaign = TourismCampaign(game, fly, recovery,
                                CampaignOptions("Passatgers v1.1", math.inf, rescue=True,
                                                **options),
-                               sleep=lambda s: None, rescue_port=game)
+                               sleep=lambda s: None, rescue_port=game, turn=turn)
     return campaign, fly
 
 
@@ -841,3 +1011,248 @@ def test_a_rescue_given_up_does_not_stop_the_next_one():
         ("pick_up", "Samlin Kerman"), ("pick_up", "Podtreyo Kerman")]
     assert director._rescued == ["Podtreyo Kerman"]
     assert director._given_up == ["Samlin Kerman"]
+
+
+# --------------------------------------------------------- the shared turn
+
+
+def _campaign_turn(board: MemoryTurnBoard, game: TurnGame | None = None) -> FlightTurn:
+    """The campaign's side of the turn, over a game seen as the turn sees it."""
+    return turn_for(game or TurnGame(current_scene=GameScene.SPACE_CENTER, active=None), board,
+                    "ksp-tourism")
+
+
+class TurnWatchingFlight(RescueFlight):
+    """Records who held the turn during each flight."""
+
+    def __init__(self, game: RescueGame, board: MemoryTurnBoard) -> None:
+        super().__init__(game)
+        self.board = board
+        self.holders: list[str | None] = []
+
+    def __call__(self, mission, orbit_visited, hop_helps=True, rescues=()) -> FlightReport:
+        holder = self.board.state.holder
+        self.holders.append(None if holder is None else holder.script)
+        return super().__call__(mission, orbit_visited, hop_helps, rescues)
+
+
+def test_each_round_waits_for_the_turn_and_gives_it_up_once_recovered():
+    # One passenger seat: the two tourists fly one round each.
+    game = RescueGame(_orbit_tourists(), [], capacity=2)
+    board = MemoryTurnBoard()
+    satellite = MemoryFlightTurn(board, "ksp-satellite")
+    satellite.take("contract")
+    turn_game = TurnGame(current_scene=GameScene.SPACE_CENTER, active=None)
+    sleeps = {"n": 0}
+
+    def satellite_finishes(sim: TurnGame) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] == 3:
+            satellite.release()
+
+    turn_game.on_sleep.append(satellite_finishes)
+    flight = TurnWatchingFlight(game, board)
+    campaign, _ = _rescue_campaign(game, flight, turn=_campaign_turn(board, turn_game),
+                                   max_flights=2, seats=1)
+    result = campaign.run()
+    assert len(result.flights) == 2 and sleeps["n"] >= 3
+    assert flight.holders == ["ksp-tourism", "ksp-tourism"]
+    assert board.state.holder is None
+
+
+def test_alarms_of_scripts_waiting_for_them_do_not_ground_the_campaign():
+    game = RescueGame(_orbit_tourists(), [])
+    game.alarms = [GameAlarm("Sonda Bob: Raise apoapsis", 600.0)]
+    board = MemoryTurnBoard()
+    MemoryFlightTurn(board, "ksp-satellite").park("Sonda Bob", 5_000.0, "Sonda Bob: ")
+    campaign, _ = _rescue_campaign(game, turn=_campaign_turn(board))
+    result = campaign.run()
+    assert len(result.flights) == 1
+    # The same alarm, with nobody waiting for it, is the player's.
+    alone, _ = _rescue_campaign(RescueGame(_orbit_tourists(), []))
+    alone._game.alarms = game.alarms
+    assert alone.run().reason is StopReason.ALARM
+
+
+def test_with_the_turn_an_alarm_does_not_postpone_the_second_rescue():
+    game = RescueGame(_orbit_tourists(), _two_rescues())
+    probe, _ = _rescue_campaign(RescueGame(_orbit_tourists(), _two_rescues()), max_rescues=2)
+    probe.run()
+    (first, second), = probe._fly.rescues
+    game.alarms = [GameAlarm("Other mission", (first.duration + second.duration) / 2.0)]
+    campaign, fly = _rescue_campaign(game, max_rescues=2, turn=_campaign_turn(MemoryTurnBoard()))
+    campaign.run()
+    (one, two), = fly.rescues
+    assert {one.kerbal, two.kerbal} == {first.kerbal, second.kerbal}
+
+
+def test_with_the_turn_a_vessel_the_player_flies_keeps_the_campaign_on_the_ground():
+    game = RescueGame(_orbit_tourists(), [])
+    board = MemoryTurnBoard()
+    turn = _campaign_turn(board, TurnGame(active="Rover", situation="flying"))
+    campaign, fly = _rescue_campaign(game, turn=turn)
+    with pytest.raises(CampaignError, match="Rover is in flight"):
+        campaign.run()
+    assert fly.rescues == [] and board.state.holder is None
+    # A vessel a script parked in orbit is no obstacle.
+    parked = TurnGame(active="Sonda Bob", situation="orbiting")
+    MemoryFlightTurn(board, "ksp-satellite").park("Sonda Bob", 9_000.0)
+    campaign, fly = _rescue_campaign(RescueGame(_orbit_tourists(), []),
+                                     turn=_campaign_turn(board, parked))
+    assert len(campaign.run().flights) == 1
+
+
+def test_a_burn_missed_while_parked_is_planned_again():
+    sim = _sim()
+    original = sim.execute
+    missed = {"n": 0}
+
+    def execute(burn: PlannedBurn) -> None:
+        if burn.label == INTERCEPT and not missed["n"]:
+            # The turn came back too late: nothing burnt, time went by.
+            missed["n"] += 1
+            sim.now = burn.ut + 600.0
+            raise BurnMissed("Intercept was due 600 s ago")
+        original(burn)
+
+    sim.execute = execute
+    operation = RescueOperation(sim, execute, sleep=sim.sleep, clock=lambda: sim.now,
+                                interval=0.1)
+    assert operation.pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    labels = [b.label for b in sim.burns]
+    # The plane change flew; the missed intercept was planned again.
+    assert missed["n"] == 1 and labels.count(INTERCEPT) == 1 and labels[-1] == MATCH_VELOCITY
+    assert "Samlin Kerman" in sim.home_crew
+
+
+class _ParkingGame:
+    """The tourist craft's game, as the director's parking sees it."""
+
+    def __init__(self, turn_game: TurnGame) -> None:
+        self.turn_game = turn_game
+        self.nodes: list[PlannedBurn] = []
+        self.alarms: list[tuple[float, str]] = []
+        self.calls: list[str] = []
+
+    # The director's game.
+    def read_flight(self):
+        return SimpleNamespace(vessel=self.turn_game.active, ut=self.turn_game.now, altitude=0.0)
+
+    def remove_nodes(self) -> None: self.nodes.clear()
+    def release_controls(self) -> None: self.calls.append("release")
+    def aim_at_node(self) -> None: self.calls.append("aim")
+
+    # The rescue port's alarms and nodes.
+    def add_maneuver(self, burn: PlannedBurn) -> None: self.nodes.append(burn)
+
+    def set_alarm(self, ut: float, title: str, description: str) -> None:
+        self.alarms.append((ut, title))
+        self.turn_game.alarms.append((ut, title))
+
+    def remove_alarms(self, title_prefix: str) -> int:
+        self.alarms = [a for a in self.alarms if not a[1].startswith(title_prefix)]
+        return self.turn_game.remove_alarms(title_prefix)
+
+
+def _parking_director(turn_game: TurnGame, board: MemoryTurnBoard):
+    game = _ParkingGame(turn_game)
+    turn = turn_for(turn_game, board, "ksp-tourism")
+    director = TourismFlightDirector(game, FlightProfile(), rescue_port=game, turn=turn,
+                                     sleep=lambda s: turn_game.tick(s))
+    director._vessel = "Cruise Ann"
+    return director, game
+
+
+def test_a_far_rescue_burn_parks_the_craft_and_takes_it_back_at_its_alarm():
+    turn_game = TurnGame(active="Cruise Ann")
+    board = MemoryTurnBoard()
+    director, game = _parking_director(turn_game, board)
+    burn = PlannedBurn(PHASING, 20_000.0, 12.0)
+    seen = {"parked": False}
+    turn_game.on_sleep.append(
+        lambda sim: seen.update(parked=seen["parked"] or bool(board.state.parked)))
+    director._park_until(burn, 20_000.0)
+    # Parked meanwhile, back at the alarm (a few minutes before the burn),
+    # the node set again and aimed at.
+    assert seen["parked"] and board.state.parked == ()
+    assert board.state.holder.script == "ksp-tourism"
+    assert 19_000.0 < turn_game.now < 20_000.0
+    assert game.nodes == [burn] and game.calls == ["release", "aim"]
+    assert turn_game.alarms == [] and turn_game.unpauses == 1
+
+
+def test_a_far_rescue_burn_whose_moment_went_by_is_missed():
+    turn_game = TurnGame(active="Cruise Ann")
+    board = MemoryTurnBoard()
+    director, game = _parking_director(turn_game, board)
+    satellite = MemoryFlightTurn(board, "ksp-satellite")
+    flying = {"started": False}
+
+    def satellite_flight(sim: TurnGame) -> None:
+        # Another script flies through the craft's alarm and well past
+        # its burn.
+        if board.state.parked and board.state.holder is None and not flying["started"]:
+            flying["started"] = True
+            satellite.take("contract")
+            sim.warp = 0
+        if sim.now > 21_000.0:
+            satellite.release()
+            sim.current_scene, sim.active = GameScene.SPACE_CENTER, None
+        elif board.state.holder is not None and board.state.holder.script == "ksp-satellite":
+            sim.now += 50.0
+
+    turn_game.on_sleep.append(satellite_flight)
+    with pytest.raises(BurnMissed):
+        director._park_until(PlannedBurn(PHASING, 20_000.0, 12.0), 20_000.0)
+    assert game.nodes == []
+
+
+def test_a_rescue_craft_waits_for_its_window_off_the_pad():
+    game = RescueGame([], [rescue("r1")])
+    events: list[tuple[str, float | None]] = []
+    game_launch = game.launch
+
+    def launch(craft, crew, name=None):
+        events.append(("launch", None))
+        return game_launch(craft, crew, name)
+
+    game.launch = launch
+    recovery = FakeRecovery(game, ["Passatgers v1.1"])
+    fly = RescueFlight(game)
+    campaign = TourismCampaign(game, fly, recovery,
+                               CampaignOptions("Passatgers v1.1", math.inf, rescue=True,
+                                               max_flights=1),
+                               sleep=lambda s: None, rescue_port=game,
+                               wait_to_launch=lambda ut: events.append(("wait", ut)))
+    campaign.run()
+    (plan,), = fly.rescues
+    assert events == [("wait", plan.window.ut), ("launch", None)]
+
+
+def test_a_tourist_round_waits_for_a_parked_probe_due_during_the_flight():
+    game = RescueGame(_orbit_tourists(), [])
+    board = MemoryTurnBoard()
+    turn_game = TurnGame(current_scene=GameScene.SPACE_CENTER, active=None)
+    satellite = MemoryFlightTurn(board, "ksp-satellite")
+    satellite.park("Sonda Bob", 1_800.0, "Sonda Bob: ")
+
+    def probe_maneuvers(sim: TurnGame) -> None:
+        if sim.now >= 1_800.0 and board.state.parked:
+            satellite.unpark("Sonda Bob")             # flown, and done
+
+    turn_game.on_sleep.append(probe_maneuvers)
+    flight = TurnWatchingFlight(game, board)
+    campaign, _ = _rescue_campaign(game, flight, turn=_campaign_turn(board, turn_game))
+    assert len(campaign.run().flights) == 1
+    assert turn_game.now >= 1_800.0                    # it flew only afterwards
+
+
+def test_rescues_wait_when_a_parked_probe_is_due_before_the_rescue_flight_is_back():
+    game = RescueGame(_orbit_tourists(), [rescue("r1")])
+    board = MemoryTurnBoard()
+    # Later than a plain flight (75 min), before the rescue would be back.
+    MemoryFlightTurn(board, "ksp-satellite").park("Sonda Bob", 3 * 3_600.0, "Sonda Bob: ")
+    campaign, fly = _rescue_campaign(game, turn=_campaign_turn(board))
+    campaign.run()
+    assert fly.rescues == [()]                         # tourists only, with a pilot
+    assert game.rescues["r1"].status is ContractStatus.ACTIVE

@@ -48,21 +48,26 @@ from ksp_control.application.ports import (
     DiscardOutcome,
     EvaState,
     GameUnavailableError,
+    HatchSighting,
     KerbalHold,
     Notice,
     RelativeState,
     RescuePort,
     SciencePort,
     TourismGamePort,
+    TurnGamePort,
 )
 from ksp_control.domain.constellation import Orbit
 from ksp_control.domain.contract_offers import OfferedContract
 from ksp_control.domain.model import GameScene
 from ksp_control.domain.rescue import (
     RESCUE_CONTRACT_TYPE,
+    HatchSpot,
     RescueContract,
+    facing_angle,
     is_low_orbit,
     kerbal_in,
+    roof_facing,
 )
 from ksp_control.domain.satellite import SATELLITE_CONTRACT_TYPE, BodyRotation, PlannedBurn
 from ksp_control.domain.science import (
@@ -158,7 +163,7 @@ def _total_funds(parameters: list[Any]) -> float:
     return total
 
 
-class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
+class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
     """Reads tourism contracts and the roster, launches and flies the craft.
 
     Responsibilities: translate remote contracts and kerbals into domain
@@ -978,6 +983,82 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
         """
         return self._call(lambda conn: bool(conn.krpc.paused))
 
+    def set_paused(self, paused: bool) -> None:
+        """Pause or unpause the game (``KRPC.paused`` can be written too).
+
+        Args:
+            paused: True to pause.
+        """
+        def write(conn: Any) -> None:
+            conn.krpc.paused = bool(paused)
+
+        self._call(write)
+
+    def active_situation(self) -> str | None:
+        """Read the situation of the active vessel.
+
+        Returns:
+            The situation in lower case ("orbiting"), ``None`` outside the
+            flight scene.
+        """
+        def read(conn: Any) -> str | None:
+            if read_scene(conn) is not GameScene.FLIGHT:
+                return None
+            vessel = conn.space_center.active_vessel
+            return None if vessel is None else _enum_name(vessel.situation)
+
+        return self._call(read)
+
+    def set_alarm(self, ut: float, title: str, description: str) -> None:
+        """Create a game alarm linked to the active vessel.
+
+        Args:
+            ut: Universal time when it goes off.
+            title: Its title.
+            description: Its text.
+        """
+        def act(conn: Any) -> None:
+            space_center = conn.space_center
+            seconds = max(1.0, float(ut) - float(space_center.ut))
+            alarm = space_center.AlarmManager.add_vessel_alarm(
+                seconds, space_center.active_vessel, title, description)
+            # Pause the game, ring and show the message: the player may not
+            # be watching. Each setting is tried on its own, so one the game
+            # refuses does not lose the others (nor the alarm).
+            settings = (
+                ("warp_action", space_center.AlarmWarpAction.pause_game),
+                ("play_sound", True),
+                ("message_action", space_center.AlarmMessageAction.message),
+            )
+            for name, value in settings:
+                try:
+                    setattr(alarm, name, value)
+                except RECOVERABLE_ERRORS as error:
+                    if is_connection_problem(error):
+                        raise
+                    logger.debug("Alarm setting %s refused: %s", name, error)
+
+        self._call(act)
+
+    def remove_alarms(self, title_prefix: str) -> int:
+        """Delete the game alarms whose titles start with a text.
+
+        Args:
+            title_prefix: Start of the titles.
+
+        Returns:
+            How many were deleted.
+        """
+        def act(conn: Any) -> int:
+            removed = 0
+            for alarm in conn.space_center.alarm_manager.alarms:
+                if str(alarm.title).startswith(title_prefix):
+                    alarm.remove()
+                    removed += 1
+            return removed
+
+        return int(self._call(act))
+
     def show(self, notice: Notice) -> None:
         """Show a message on the game screen; never fails.
 
@@ -1191,14 +1272,11 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
             home = _find_vessel(conn, vessel, self._vessels_seen)
             if kerbal is None or home is None or home == kerbal:
                 return None
-            # ``Part.available_seats`` read 0 for a Mk1 crew cabin with one of
-            # its two seats free (seen in game): count the seats instead. A
-            # command pod comes first: it surely has a hatch.
-            free = [p for p in home.parts.all if int(p.crew_capacity) > len(list(p.crew))]
-            seat = next((p for p in free if _is_command(p)), free[0] if free else None)
+            seat = _boarding_part(home)
             if seat is None:
                 return None
             frame = kerbal.reference_frame
+            own = seat.reference_frame
             inertial = home.orbit.body.non_rotating_reference_frame
             low, high = seat.bounding_box(seat.reference_frame)
             # The part's own frame has its y axis along the part: the side
@@ -1213,9 +1291,96 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
                 velocity=tuple(space_center.transform_direction(relative, inertial, frame)),
                 at_hatch=kerbal.control.airlock is not None,
                 on_ladder=kerbal.control.ladder is not None,
+                part_name=str(seat.name),
+                part_x=tuple(space_center.transform_direction((1.0, 0.0, 0.0), own, frame)),
+                part_z=tuple(space_center.transform_direction((0.0, 0.0, 1.0), own, frame)),
             )
 
         return self._call(read)
+
+    def hatch_sighting(self) -> HatchSighting | None:
+        """Read which part's hatch the active kerbal is at, and where.
+
+        Returns:
+            The part's internal name and the kerbal's position in the
+            part's own frame, or ``None`` when not at a hatch.
+        """
+        def read(conn: Any) -> HatchSighting | None:
+            kerbal = conn.space_center.active_vessel
+            if kerbal is None:
+                return None
+            # ``Control.airlock`` is the part whose hatch the kerbal is at
+            # (null away from hatches, or for a vessel that is no kerbal).
+            part = kerbal.control.airlock
+            if part is None:
+                return None
+            return HatchSighting(part=str(part.name),
+                                 position=tuple(kerbal.position(part.reference_frame)))
+
+        return self._call(read)
+
+    def hatch_part(self, vessel: str) -> str | None:
+        """Name the part a kerbal boarding the vessel would head for.
+
+        Args:
+            vessel: The vessel to board.
+
+        Returns:
+            The part's internal name, or ``None`` without a free seat.
+        """
+        def read(conn: Any) -> str | None:
+            home = _find_vessel(conn, vessel, self._vessels_seen)
+            seat = None if home is None else _boarding_part(home)
+            return None if seat is None else str(seat.name)
+
+        return self._call(read)
+
+    def face_hatch(self, vessel: str, spot: HatchSpot, target: str) -> float | None:
+        """Roll the vessel about its nose until its hatch faces a target.
+
+        The geometry is worked out in the vessel's own frame (x right, y
+        nose, z belly, so the roof is -z), where the hatch of the boarding
+        part and the target are read; the autopilot then gets the nose and
+        the roof wanted in the body's non-rotating frame, which does not
+        turn with the vessel (``AutoPilot.set_direction_and_up``, roll 0:
+        the roof along ``up``).
+
+        Args:
+            vessel: The vessel to turn (the active one).
+            spot: Where the hatch of its boarding part is.
+            target: Name of the vessel the hatch is to face.
+
+        Returns:
+            Degrees still to roll, or ``None`` when something is missing.
+        """
+        def act(conn: Any) -> float | None:
+            space_center = conn.space_center
+            home = _find_vessel(conn, vessel, self._vessels_seen)
+            other = _find_vessel(conn, target, self._vessels_seen)
+            if home is None or other is None or home == other:
+                return None
+            seat = _boarding_part(home)
+            if seat is None:
+                return None
+            frame = home.reference_frame
+            outwards = (math.cos(spot.azimuth), 0.0, math.sin(spot.azimuth))
+            hatch = tuple(space_center.transform_direction(outwards, seat.reference_frame,
+                                                           frame))
+            towards = tuple(other.position(frame))
+            nose, roof = (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)
+            left = abs(math.degrees(facing_angle(nose, hatch, towards)))
+            up = roof_facing(nose, roof, hatch, towards)
+            inertial = home.orbit.body.non_rotating_reference_frame
+            autopilot = home.auto_pilot
+            # Frame first, then target (see ``point``).
+            autopilot.reference_frame = inertial
+            autopilot.set_direction_and_up(
+                tuple(space_center.transform_direction(nose, frame, inertial)),
+                tuple(space_center.transform_direction(up, frame, inertial)))
+            autopilot.engaged = True
+            return left
+
+        return self._call(act)
 
     def set_jetpack(self, on: bool) -> None:
         """Deploy or stow the jetpack of the active kerbal.
@@ -1744,6 +1909,23 @@ def _is_command(part: Any) -> bool:
     if int(part.crew_capacity) <= 0:
         return False
     return any(str(module.name) == "ModuleCommand" for module in part.modules)
+
+
+def _boarding_part(vessel: Any) -> Any:
+    """The part a kerbal boarding a vessel heads for.
+
+    ``Part.available_seats`` read 0 for a Mk1 crew cabin with one of its
+    two seats free (seen in game), so the seats are counted instead. A
+    command pod comes first: it surely has a hatch.
+
+    Args:
+        vessel: Remote vessel (loaded).
+
+    Returns:
+        The remote part, or ``None`` when no part has a free seat.
+    """
+    free = [p for p in vessel.parts.all if int(p.crew_capacity) > len(list(p.crew))]
+    return next((p for p in free if _is_command(p)), free[0] if free else None)
 
 
 def _find_vessel(conn: Any, name: str, seen: dict[str, Any] | None = None) -> Any:
