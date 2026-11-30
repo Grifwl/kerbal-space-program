@@ -198,7 +198,7 @@ class RescueOperation:
                 logger.warning("Rescue of %s given up: %s. The contract stays accepted for "
                                "another flight", plan.kerbal, error)
                 return False
-            self._bring_aboard(plan, home)
+            self.bring_aboard(plan.kerbal, home)
             return True
         finally:
             if self._port.active_vessel() == home:
@@ -345,24 +345,27 @@ class RescueOperation:
 
     # ------------------------------------------------------------------- EVA
 
-    def _bring_aboard(self, plan: RescuePlan, home: str) -> None:
-        """Bring the kerbal aboard, automatically or else by the player.
+    def bring_aboard(self, kerbal: str, home: str) -> None:
+        """Bring a kerbal in orbit aboard, automatically or else by the player.
+
+        Used for the rescued kerbal, and for a kerbal of the craft that
+        went out for science and let go of it.
 
         Args:
-            plan: The rescue.
+            kerbal: Full name.
             home: Name of the craft.
         """
         self._port.free_command_seat(home)
         try:
-            self._eva(plan.kerbal, home)
+            self._eva(kerbal, home)
         except (EvaFailed, GameUnavailableError) as error:
             logger.warning("Automatic EVA failed (%s)", error)
-            if not self._fetch_and_retry(plan.kerbal, home):
-                logger.warning("Bring %s aboard %s by hand", plan.kerbal, home)
-                self._wait_for_boarding(plan.kerbal, home)
+            if not self._fetch_and_retry(kerbal, home):
+                logger.warning("Bring %s aboard %s by hand", kerbal, home)
+                self._wait_for_boarding(kerbal, home)
         if self._port.active_vessel() != home:
             self._port.switch_to(home)
-        logger.info("%s is aboard %s", plan.kerbal, home)
+        logger.info("%s is aboard %s", kerbal, home)
 
     def _fetch_and_retry(self, kerbal: str, home: str) -> bool:
         """Fly the craft to a kerbal that drifted away, then try the EVA again.

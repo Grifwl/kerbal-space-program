@@ -394,9 +394,12 @@ Each flight:
    if the craft has any, are lowered under the canopies once slower than
    100 m/s: away from the reentry heat and long before the ground.
 6. **Recovers** the vessel and the pieces of it that landed (same rules as
-   `ksp-recover`, but only this craft and its debris; other landed vessels
-   are left alone). Recovering the tourists completes their itineraries,
-   and their contracts once no tourist of them is left waiting.
+   `ksp-recover`, but only this craft and its debris, and a kerbal that
+   came down under its own parachute after gathering science; other
+   landed vessels are left alone). Recovering the tourists completes their itineraries, and
+   their contracts once no tourist of them is left waiting. The science
+   gathered on the way (see "Gathering science on the way") is paid at
+   the same time.
 
 The campaign stops, and asks you to look, when something does not go to
 plan: a tourist whose itinerary is not completed after the recovery, a
@@ -518,6 +521,64 @@ empty pod is left in orbit. The rescued kerbal joins your roster. First
 real rescue (Samlin, 80 km pod): the timed launch, the rendezvous and the
 hold near the pod worked; the EVA needed help, which led to the changes
 above, not yet flown again.
+
+### Gathering science on the way
+
+Unless `--no-science` is given, every flight also gathers the science it
+can reach, at the moments when the vessel is calm enough for it:
+
+- **on the launch pad**, before the ignition;
+- **in space**: in orbit once the tourists' orbit is counted, and again
+  after the deorbit burn when the reentry is still five minutes away or
+  more (two different places over Kerbin);
+- **under the parachutes**, every few seconds once the canopies hold the
+  capsule below 15 m/s; the physics warp stops while the script works and
+  starts again afterwards;
+- **on the ground** (or the sea), once the capsule rests.
+
+What pays is read from the game itself: each experiment's science subject
+for the place and situation ("EVA Report while flying over Kerbin's
+Shores") tells how much of it has already been earned. An experiment runs
+when its subject can still pay `--min-science` points (default 1). Each
+subject is gathered **once per flight**: the game only adds a result to
+its subject when it is recovered, so until then it would still look
+unexplored. The game may show its results window each time: it does not
+stop anything.
+
+- The craft's own experiments (the pod's crew report, or any science part
+  it carries) run without anyone leaving the vessel. Once an experiment
+  has its result, the doors or cover it opened are closed again (the
+  SC-9001 Science Jr.'s doors, the Mystery Goo's cover). With an
+  **Experiment Storage Unit** on board, its "Collect All" is used after
+  each round of experiments: the experiments are emptied into it, so the
+  crew report can run again at the next place (the Science Jr. and the
+  Goo cannot: they need a scientist to be reset).
+- The **EVA report** and the **surface sample** only exist while a kerbal
+  is outside, so the first visit to a place means stepping out to see;
+  the place is then remembered for the rest of the run (the launch pad is
+  tried once per run, not every flight). The pilot goes out, or, on a
+  rescue flight (no pilot), the rescued kerbal once aboard; never a
+  tourist (the game does not let them).
+  - The kerbal holds on to the pod at the hatch while it works, and
+    boards again: the data goes into the pod with it, and it is recovered
+    with the vessel. It **never lets go on purpose**, not even on the
+    ground (a capsule left standing upright would leave it no way back to
+    the hatch): the surface sample is taken from the pod's side, when the
+    game allows it there. That goes for the launch pad too.
+  - Under the parachutes, only 250 m or more above the ground. A kerbal
+    that does not catch the pod at all opens its own parachute and lands
+    next to the capsule; the flight waits until it is down before ending
+    (a kerbal still in the air would be lost at the recovery), and it is
+    recovered with the vessel.
+  - In space, a kerbal that drifted away is flown back with the rescue's
+    jetpack routine. Otherwise, when the hatch refuses the kerbal, a
+    message asks you to board it by hand, and the flight waits.
+
+The flight summary adds the science gathered ("science +16.0 from 2
+result(s)"), paid by the recovery like the tourists. Not yet flown in
+game: watch the first EVAs (whether the kerbal holds on at the hatch under
+the parachutes, whether the game allows the surface sample from the
+ladder of a landed pod), the Science Jr.'s doors and the storage unit.
 
 ## Relay constellation
 
@@ -761,11 +822,13 @@ src/ksp_control/
 │   ├── constellation.py Relay ring plan, resonant orbit, transfers, Kepler
 │   │                    propagation, slots and probe names
 │   ├── satellite.py     Satellite contracts, plane change, transfer, launch window
-│   └── rescue.py        Rescue contracts, intercept, approach, jetpack guidance
+│   ├── rescue.py        Rescue contracts, intercept, approach, jetpack guidance
+│   └── science.py       Science subjects, situations, what is worth running
 ├── application/         Use cases + ports
 │   ├── ports.py         GameTelemetryPort, EconomyRepositoryPort, FleetPort,
 │   │                    PartTestGamePort, TourismGamePort, ConstellationGamePort,
-│   │                    SatelliteGamePort, RescuePort, VesselDesignsPort
+│   │                    SatelliteGamePort, RescuePort, SciencePort,
+│   │                    VesselDesignsPort
 │   ├── economy_monitor.py
 │   ├── vessel_recovery.py
 │   ├── part_test_assistant.py
@@ -775,7 +838,8 @@ src/ksp_control/
 │   ├── satellite_flight.py    Flies a probe to a parking orbit, executes node burns
 │   ├── satellite_mission.py   Contract -> window -> launch -> burns or nodes + alarms
 │   ├── countdown.py           Launch window countdown with stepped time warp
-│   └── rescue_operation.py    Rendezvous with a stranded kerbal's pod, EVA, boarding
+│   ├── rescue_operation.py    Rendezvous with a stranded kerbal's pod, EVA, boarding
+│   └── science_collection.py  Experiments that pay, EVAs for science, spots tried
 ├── adapters/
 │   ├── game/            kRPC telemetry, fleet, part tests, tourism, constellation and
 │   │                    satellites; contract text parsing; simulated telemetry

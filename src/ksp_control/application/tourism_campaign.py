@@ -11,9 +11,11 @@ Each round of the campaign:
 3. launches the craft with a pilot (taking turns) and the tourists;
 4. flies the mission (``TourismFlightDirector``), staying in orbit until
    the game counts it for the tourists;
-5. recovers the vessel and whatever pieces of it landed, which brings the
-   tourists home, completes their itineraries and, once a contract has no
-   tourist left waiting, the contract;
+5. recovers the vessel and whatever pieces of it landed (and any crew
+   member the flight left outside after gathering science), which brings
+   the tourists home, completes their itineraries and, once a contract
+   has no tourist left waiting, the contract; the science gathered is
+   paid by the same recovery;
 
 and starts again, until the target is reached or no suitable contract is
 left.
@@ -56,7 +58,7 @@ from ksp_control.application.tourism_flight import (
 from ksp_control.application.vessel_recovery import VesselRecoveryService
 from ksp_control.domain.constellation import format_duration
 from ksp_control.domain.ledger import owner_vessel
-from ksp_control.domain.recovery import RecoveryPolicy
+from ksp_control.domain.recovery import RecoveryDecision, RecoveryPolicy
 from ksp_control.domain.rescue import (
     FREE_LAUNCH_INCLINATION,
     TIMED_PHASING_GAP,
@@ -762,7 +764,7 @@ class TourismCampaign:
                 f"{error}. The vessel was recovered from the launch pad (full refund); the "
                 "craft needs more delta-v for these tourists"
             ) from error
-        self._recover(vessel)
+        self._recover(vessel, also=report.left_out)
 
         statuses, delivered = self._wait_for_delivery(plan)
         # Rewards paid between the launch and now: the itineraries of the
@@ -932,24 +934,36 @@ class TourismCampaign:
             return None
         return f"{prefix} {self._person_name()}"
 
-    def _recover(self, vessel: str) -> float:
+    def _recover(self, vessel: str, also: tuple[str, ...] = ()) -> float:
         """Recover the landed vessel and the pieces that came off it.
 
-        Only vessels of this flight are recovered: the vessel itself and
-        its debris ("X Debris", "Escombros de X"). Other landed vessels of
-        the save are left alone.
+        Only vessels of this flight are recovered: the vessel itself, its
+        debris ("X Debris", "Escombros de X") and the crew members it left
+        outside (``also``). Other landed vessels of the save are left
+        alone.
 
         Args:
             vessel: Name of the flown vessel.
+            also: Kerbals on EVA that belong to the flight: recovered
+                whatever their value (they carry science, and the crew
+                member comes home), when the game lets them be.
 
         Returns:
             Funds received.
         """
-        decisions = [
-            d if owner_vessel(d.vessel.name) == vessel
-            else replace(d, recover=False, reason="not part of this flight")
-            for d in self._recovery.plan(RecoveryPolicy(include_active=True))
-        ]
+        def decide(d: RecoveryDecision) -> RecoveryDecision:
+            """The campaign's decision for one vessel of the save."""
+            if d.vessel.name in also:
+                if d.vessel.recoverable:
+                    return replace(d, recover=True, reason="crew member left outside for science")
+                logger.warning("%s cannot be recovered (%s): recover them by hand",
+                               d.vessel.name, d.vessel.situation)
+                return d
+            if owner_vessel(d.vessel.name) == vessel:
+                return d
+            return replace(d, recover=False, reason="not part of this flight")
+
+        decisions = [decide(d) for d in self._recovery.plan(RecoveryPolicy(include_active=True))]
         outcomes = self._recovery.execute(decisions)
         for outcome in outcomes:
             logger.info("Recovery of %s: %s%s", outcome.decision.vessel.name, outcome.message,

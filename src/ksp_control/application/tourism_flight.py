@@ -65,6 +65,17 @@ heading to the plan's parking orbit and, once in orbit, has
 counted and the craft comes home. A rescue given up leaves the flight to
 go on as a plain orbital one.
 
+With a ``ScienceCollector`` (``science_port``), the flight also gathers
+the science within reach at its calm moments: on the launch pad before the
+ignition, in orbit once the tourists' orbit is counted, after the deorbit
+burn when the reentry is still minutes away, under the parachutes once
+they hold the capsule slow (the physics warp stops meanwhile) and on the
+ground. A crew member may step out for the EVA report and the surface
+sample, holding on at the hatch, and boards again; a kerbal that falls
+off under the parachutes comes down under its own and is reported for
+recovery with the vessel. The time spent on
+science does not count against the flight's timeout.
+
 While the player switches to another vessel (an EVA, say), the director
 waits without commanding anything: every control acts on the active
 vessel, so it would be steering the kerbal instead of the rocket.
@@ -83,9 +94,11 @@ from dataclasses import dataclass
 from enum import Enum
 
 from ksp_control.application.countdown import count_down
-from ksp_control.application.ports import RescuePort, TourismGamePort
+from ksp_control.application.ports import RescuePort, SciencePort, TourismGamePort
 from ksp_control.application.rescue_operation import RescueOperation, RescuePlan
+from ksp_control.application.science_collection import Moment, ScienceCollector
 from ksp_control.domain.satellite import PlannedBurn
+from ksp_control.domain.science import MIN_SCIENCE, ScienceResult
 from ksp_control.domain.tourism import (
     FlightProfile,
     FlightTelemetry,
@@ -131,6 +144,14 @@ RESCUE_DEORBIT_MARGIN = 30.0
 # Landing gear goes down under the canopy once slower than this, in m/s:
 # out of the reentry heat and the fast air, long before the ground.
 GEAR_SPEED = 100.0
+# Science under the parachutes is looked at only below this speed, in m/s:
+# the canopies fully open, the capsule coming down gently.
+AIR_SCIENCE_SPEED = 15.0
+# Real seconds between two looks at the science under the parachutes.
+AIR_SCIENCE_INTERVAL = 5.0
+# A kerbal only goes out in space with at least this long before the
+# reentry, in game seconds.
+SPACE_SCIENCE_TIME = 300.0
 
 
 class FlightError(RuntimeError):
@@ -190,6 +211,9 @@ class FlightReport:
         reentry_heat: The same during the reentry and the descent.
         rescued: For a flight with a rescue, whether the kerbal came
             aboard; ``None`` when no rescue was flown.
+        science: Results gathered on the way, to be paid on recovery.
+        left_out: Kerbals of the flight left outside the vessel (landed
+            on foot or under their own parachute), to be recovered with it.
     """
 
     vessel: str
@@ -203,6 +227,8 @@ class FlightReport:
     ascent_heat: float = 0.0
     reentry_heat: float = 0.0
     rescued: bool | None = None
+    science: tuple[ScienceResult, ...] = ()
+    left_out: tuple[str, ...] = ()
 
 
 class TourismFlightDirector:
@@ -231,6 +257,8 @@ class TourismFlightDirector:
         clock: Callable[[], float] = time.monotonic,
         rescue_port: RescuePort | None = None,
         on_countdown: Callable[[float, int], None] | None = None,
+        science_port: SciencePort | None = None,
+        min_science: float = MIN_SCIENCE,
     ) -> None:
         """Create the director.
 
@@ -247,11 +275,19 @@ class TourismFlightDirector:
                 (launch window, rendezvous, EVA); ``None``: no rescues.
             on_countdown: Called during the launch countdown with the game
                 seconds left and the time warp rate (the terminal line).
+            science_port: Port for gathering science on the way;
+                ``None``: no science.
+            min_science: Points a science subject must still pay to be
+                worth a run.
         """
         self._rescue_port = rescue_port
         self._on_countdown = on_countdown
         self._rescuer = (None if rescue_port is None
                          else RescueOperation(rescue_port, self._execute_planned, sleep, clock))
+        # One collector for the whole run: it remembers the spots tried.
+        self._science = (None if science_port is None else ScienceCollector(
+            science_port, min_science, sleep, clock,
+            bring_aboard=None if self._rescuer is None else self._rescuer.bring_aboard))
         # Set at the start of each flight that takes on a rescue.
         self._rescue: RescuePlan | None = None
         self._rescued: bool | None = None
@@ -337,6 +373,9 @@ class TourismFlightDirector:
         if rescue is not None and self._rescue is None:
             logger.warning("No orbit this flight: the rescue of %s waits for another one",
                            rescue.kerbal)
+        if self._science is not None:
+            self._science.start_flight(t.vessel)
+            self._collect_science(Moment.PAD)
         heading = profile.heading
         if self._rescue is not None and self._rescue.window is not None:
             # Into the pod's plane: wait for the pad to pass under it.
@@ -370,6 +409,7 @@ class TourismFlightDirector:
         last_ut = t.ut
         released = False
         gear_down = False
+        next_air_science = -math.inf
         pitch = 90.0
         reached_space = False
         reached_orbit = False
@@ -474,6 +514,9 @@ class TourismFlightDirector:
                 if self._jettison(t):
                     continue
                 if not warped:
+                    if reentry_ut is not None and reentry_ut - t.ut > SPACE_SCIENCE_TIME:
+                        self._collect_science(Moment.SPACE)
+                        t = self._read_own()
                     self._game.hold_retrograde()
                     warped = True
                     # Stop early enough for the autopilot to turn the heat
@@ -512,6 +555,18 @@ class TourismFlightDirector:
                     released = True
                     if profile.warp and profile.physics_warp > 0 and not t.on_ground:
                         self._game.set_physics_warp(profile.physics_warp)
+                if (released and self._science is not None and not t.on_ground
+                        and t.surface_speed < AIR_SCIENCE_SPEED
+                        and self._clock() >= next_air_science):
+                    next_air_science = self._clock() + AIR_SCIENCE_INTERVAL
+                    if self._science.worth_stopping(Moment.AIR):
+                        # No EVA under time warp; started again afterwards.
+                        self._game.set_physics_warp(0)
+                        self._sleep(1.0)
+                        self._collect_science(Moment.AIR)
+                        if profile.warp and profile.physics_warp > 0:
+                            self._game.set_physics_warp(profile.physics_warp)
+                        continue
                 if released and not gear_down and not t.on_ground and t.surface_speed < GEAR_SPEED:
                     # Legs soften the touchdown on land; lowered earlier
                     # they would face the reentry heat and the fast air.
@@ -523,6 +578,11 @@ class TourismFlightDirector:
                 if t.on_ground and abs(t.vertical_speed) < 1.0:
                     self._game.set_physics_warp(0)
                     logger.info("%s: %s", t.vessel, t.situation)
+                    if self._science is not None:
+                        self._collect_science(Moment.SURFACE)
+                        # The flight ends with the recovery: a kerbal still
+                        # in the air then would be lost.
+                        self._science.wait_for_left_out()
                     phase = Phase.LANDED
 
         # Let the vessel settle before it is recovered.
@@ -532,7 +592,9 @@ class TourismFlightDirector:
                             reached_orbit=reached_orbit, delta_v_launch=delta_v_launch,
                             delta_v_orbit=delta_v_orbit, orbit_delta_v_needed=orbit_delta_v_needed,
                             ascent_heat=ascent_heat, reentry_heat=reentry_heat,
-                            rescued=self._rescued)
+                            rescued=self._rescued,
+                            science=() if self._science is None else self._science.results,
+                            left_out=() if self._science is None else self._science.left_out)
 
     # ---------------------------------------------------------------- orbit
 
@@ -615,6 +677,7 @@ class TourismFlightDirector:
                 self._deadline = self._clock() + self._timeout
             left = self._game.read_propulsion()
         self._wait_for_orbit_objectives(orbit_visited)
+        self._collect_science(Moment.SPACE)
 
         t = self._read_own()
         if (profile.brake_periapsis is not None
@@ -746,6 +809,20 @@ class TourismFlightDirector:
         delta_v = -min(propulsion.delta_v, max(2 * abs(estimate), 50.0))
         self._burn("Deorbit", burn_at, delta_v, propulsion,
                    stop=lambda r: r.periapsis <= profile.deorbit_periapsis)
+
+    def _collect_science(self, moment: Moment) -> None:
+        """Gather the science within reach, outside the flight's timeout.
+
+        Args:
+            moment: The moment of the flight.
+        """
+        if self._science is None:
+            return
+        started = self._clock()
+        self._science.collect(moment)
+        # An EVA, or the player boarding a kerbal by hand, is no reason
+        # to give the flight up.
+        self._deadline += self._clock() - started
 
     def _execute_planned(self, burn: PlannedBurn) -> None:
         """Execute a burn with all three components (for the rescue).

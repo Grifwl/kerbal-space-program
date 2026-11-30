@@ -46,9 +46,11 @@ from ksp_control.adapters.game.krpc_connection import (
 from ksp_control.application.ports import (
     EvaState,
     GameUnavailableError,
+    KerbalHold,
     Notice,
     RelativeState,
     RescuePort,
+    SciencePort,
     TourismGamePort,
 )
 from ksp_control.domain.constellation import Orbit
@@ -60,6 +62,12 @@ from ksp_control.domain.rescue import (
     kerbal_in,
 )
 from ksp_control.domain.satellite import BodyRotation, PlannedBurn
+from ksp_control.domain.science import (
+    ExperimentState,
+    ScienceSpot,
+    ScienceSubject,
+    science_situation,
+)
 from ksp_control.domain.tourism import (
     ContractStatus,
     EngineState,
@@ -148,7 +156,7 @@ def _total_funds(parameters: list[Any]) -> float:
     return total
 
 
-class KrpcTourismGame(TourismGamePort, RescuePort):
+class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
     """Reads tourism contracts and the roster, launches and flies the craft.
 
     Responsibilities: translate remote contracts and kerbals into domain
@@ -1224,6 +1232,225 @@ class KrpcTourismGame(TourismGamePort, RescuePort):
         """Climb the active kerbal into the part whose hatch it is at."""
         self._call(lambda conn: conn.space_center.active_vessel.control.board())
 
+    # --------------------------------------------------------------- science
+
+    def science_spot(self) -> ScienceSpot | None:
+        """Read the situation and biome of the active vessel, for science.
+
+        Returns:
+            The spot, or ``None`` outside the flight scene.
+        """
+        def read(conn: Any) -> ScienceSpot | None:
+            if read_scene(conn) is not GameScene.FLIGHT:
+                return None
+            vessel = conn.space_center.active_vessel
+            if vessel is None:
+                return None
+            body = vessel.orbit.body
+            flight = vessel.flight(body.reference_frame)
+            altitude = float(flight.mean_altitude)
+            depth = float(body.atmosphere_depth) if body.has_atmosphere else 0.0
+            situation = science_situation(
+                _enum_name(vessel.situation), altitude, depth,
+                float(body.flying_high_altitude_threshold),
+                float(body.space_high_altitude_threshold))
+            # Above the ground, or above the sea where it is closer.
+            return ScienceSpot(str(body.name), situation, str(vessel.biome),
+                               float(flight.surface_altitude))
+
+        return self._call(read)
+
+    def experiments(self, vessel: str) -> list[ExperimentState]:
+        """Read every science experiment of a vessel.
+
+        The key of each one is its position in ``Parts.experiments``,
+        which stays the same while the vessel does not change (the
+        application reads again right before running one).
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The experiments; empty without such a vessel.
+        """
+        def read(conn: Any) -> list[ExperimentState]:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return []
+            return [_experiment_state(index, experiment)
+                    for index, experiment in enumerate(remote.parts.experiments)]
+
+        return self._call(read)
+
+    def run_experiment(self, vessel: str, key: str) -> None:
+        """Run one experiment of a vessel.
+
+        Args:
+            vessel: Its name.
+            key: ``ExperimentState.key`` from a reading just made.
+        """
+        def act(conn: Any) -> None:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                raise GameUnavailableError(f"no vessel named {vessel}")
+            remote.parts.experiments[int(key)].run()
+
+        self._call(act)
+
+    def eva_crew(self, vessel: str) -> list[str]:
+        """Name the crew of a vessel that may go out (no tourists).
+
+        A rescued kerbal is "unowned" until recovered; it comes after the
+        vessel's own crew.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            Full names: crew first, then unowned kerbals, in seat order.
+        """
+        def read(conn: Any) -> list[str]:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return []
+            members = [(str(m.name), _enum_name(m.type)) for m in remote.crew]
+            return ([name for name, kind in members if kind == "crew"]
+                    + [name for name, kind in members if kind == "unowned"])
+
+        return self._call(read)
+
+    def close_covers(self, vessel: str, key: str) -> int:
+        """Close the doors or cover of an experiment's part, if open.
+
+        Doors and covers are ``ModuleAnimateGeneric``: its ``Toggle``
+        event flips them, and its ``animTime`` field tells how far open
+        they are (0 closed, 1 open).
+
+        Args:
+            vessel: Its name.
+            key: ``ExperimentState.key`` of the experiment.
+
+        Returns:
+            How many were closed.
+        """
+        def act(conn: Any) -> int:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return 0
+            part = remote.parts.experiments[int(key)].part
+            closed = 0
+            for module in part.modules:
+                if str(module.name) != "ModuleAnimateGeneric":
+                    continue
+                opened = next((_field_number(f) for f in module.field_list
+                               if str(f.name) == "animTime"), 0.0)
+                toggle = next((e for e in module.event_list if str(e.name) == "Toggle"), None)
+                if opened > 0.5 and toggle is not None:
+                    toggle.trigger()
+                    closed += 1
+            return closed
+
+        try:
+            return int(self._call(act))
+        except GameUnavailableError as error:
+            logger.warning("Could not close the experiment's doors: %s", error)
+            return 0
+
+    def store_experiments(self, vessel: str) -> int:
+        """Collect every result into the vessel's experiment storage units.
+
+        Triggers "Collect All" (``CollectAllEvent`` of
+        ``ModuleScienceContainer``) where the game shows it: on an
+        Experiment Storage Unit, not on a command pod, whose container is
+        for kerbals on EVA only.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            How many storage units collected.
+        """
+        def act(conn: Any) -> int:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return 0
+            stored = 0
+            for module in remote.parts.modules_with_name("ModuleScienceContainer"):
+                event = next((e for e in module.event_list
+                              if str(e.name) == "CollectAllEvent" and bool(e.visible)), None)
+                if event is not None:
+                    event.trigger()
+                    stored += 1
+            return stored
+
+        return int(self._call(act))
+
+    def kerbal_hold(self) -> KerbalHold | None:
+        """Read how the active kerbal on EVA holds on.
+
+        Returns:
+            The state, or ``None`` when the active vessel is not a kerbal.
+        """
+        def read(conn: Any) -> KerbalHold | None:
+            if read_scene(conn) is not GameScene.FLIGHT:
+                return None
+            kerbal = conn.space_center.active_vessel
+            if kerbal is None or _enum_name(kerbal.type) != "eva":
+                return None
+            control = kerbal.control
+            return KerbalHold(situation=_enum_name(kerbal.situation),
+                              at_hatch=control.airlock is not None,
+                              on_ladder=control.ladder is not None)
+
+        return self._call(read)
+
+    def deploy_kerbal_chute(self) -> bool:
+        """Open the personal parachute of the active kerbal on EVA.
+
+        The kerbal's parachute module is a kind of stock parachute, so
+        kRPC's parachute controls reach it.
+
+        Returns:
+            Whether the game took the order.
+        """
+        def act(conn: Any) -> bool:
+            kerbal = conn.space_center.active_vessel
+            chutes = list(kerbal.parts.parachutes)
+            for chute in chutes:
+                chute.deploy()
+            if not chutes:
+                kerbal.control.parachutes = True
+            return True
+
+        try:
+            return bool(self._call(act))
+        except GameUnavailableError as error:
+            logger.warning("The kerbal's parachute did not open: %s", error)
+            return False
+
+    def vessel_situation(self, vessel: str) -> str | None:
+        """Read the situation of any vessel, a kerbal on EVA included.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The situation in lower case, or ``None`` when it is gone (a
+            kerbal that boarded no longer exists as a vessel).
+        """
+        def read(conn: Any) -> str | None:
+            remote = _find_vessel(conn, vessel, self._vessels_seen)
+            if remote is None:
+                return None
+            try:
+                return _enum_name(remote.situation)
+            except RECOVERABLE_ERRORS as error:
+                if is_connection_problem(error):
+                    raise
+                return None  # a handle kept from before it boarded
+
+        return self._call(read)
+
     # ------------------------------------------------------------- plumbing
 
     def close(self) -> None:
@@ -1292,6 +1519,53 @@ def _to_orbit(orbit: Any) -> Orbit | None:
         mean_anomaly_at_epoch=float(orbit.mean_anomaly_at_epoch),
         epoch=float(orbit.epoch),
     )
+
+
+def _field_number(field: Any) -> float:
+    """Read a numeric part module field, whatever its exact type.
+
+    Args:
+        field: Remote ``PartField``.
+
+    Returns:
+        Its value (0 when it cannot be read as a number).
+    """
+    try:
+        return float(field.float_value)
+    except RECOVERABLE_ERRORS as error:
+        if is_connection_problem(error):
+            raise
+    try:
+        # The string shown in the menu; the game is in Spanish (comma).
+        return float(str(field.value).replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def _experiment_state(index: int, experiment: Any) -> ExperimentState:
+    """Turn a remote experiment into a domain value.
+
+    Args:
+        index: Its position in ``Parts.experiments`` (its key).
+        experiment: Remote ``Experiment``.
+
+    Returns:
+        The experiment, with its subject when it is available here.
+    """
+    available = bool(experiment.available)
+    subject = None
+    if available:
+        # A structure since kRPC 0.8: a named tuple with snake_case fields.
+        remote = experiment.science_subject
+        if remote is not None:
+            subject = ScienceSubject(str(remote.id), str(remote.title), float(remote.science),
+                                     float(remote.science_cap))
+    has_data = bool(experiment.has_data)
+    data_value = (sum(float(d.science_value) for d in experiment.data) if has_data else 0.0)
+    return ExperimentState(key=str(index), name=str(experiment.name), title=str(experiment.title),
+                           available=available, has_data=has_data,
+                           inoperable=bool(experiment.inoperable), subject=subject,
+                           data_value=data_value)
 
 
 def _is_command(part: Any) -> bool:

@@ -20,6 +20,7 @@ from ksp_control.domain.part_tests import EditorState, FlightState, TestContract
 from ksp_control.domain.recovery import VesselReport
 from ksp_control.domain.rescue import RescueContract
 from ksp_control.domain.satellite import BodyRotation, PlannedBurn, SatelliteContract
+from ksp_control.domain.science import ExperimentState, ScienceSpot
 from ksp_control.domain.tourism import (
     ContractStatus,
     EngineState,
@@ -1302,6 +1303,196 @@ class RescuePort(ABC):
         Raises:
             GameUnavailableError: When it is not at a hatch or there is no
                 free seat.
+        """
+
+    @abstractmethod
+    def active_vessel(self) -> str | None:
+        """Name the active vessel.
+
+        Returns:
+            Its name, or ``None`` outside the flight scene.
+        """
+
+    @abstractmethod
+    def switch_to(self, vessel: str) -> None:
+        """Make a vessel the active one and wait for it.
+
+        Args:
+            vessel: Its name.
+        """
+
+    @abstractmethod
+    def show(self, notice: Notice) -> None:
+        """Show a message on the game screen (never fails).
+
+        Args:
+            notice: The message.
+        """
+
+
+@dataclass(frozen=True)
+class KerbalHold:
+    """How the active kerbal on EVA is holding on.
+
+    Attributes:
+        situation: The kerbal's own KSP situation in lower case
+            (``landed``, ``splashed``, ``flying``...).
+        at_hatch: Whether it is at a hatch it could board through.
+        on_ladder: Whether it is holding a ladder (a pod's handholds
+            count).
+    """
+
+    situation: str
+    at_hatch: bool
+    on_ladder: bool
+
+
+class SciencePort(ABC):
+    """What gathering science during a flight needs from the game.
+
+    Experiments are read and run on a named vessel: the flown one, or the
+    kerbal it sent out on EVA. The EVA steps (out, board, switch back) are
+    the ones the rescue uses too, so one adapter can serve both ports.
+    """
+
+    @abstractmethod
+    def science_spot(self) -> ScienceSpot | None:
+        """Read where the active vessel is, for science.
+
+        Returns:
+            The spot, or ``None`` outside the flight scene.
+        """
+
+    @abstractmethod
+    def experiments(self, vessel: str) -> list[ExperimentState]:
+        """Read every science experiment of a vessel.
+
+        Args:
+            vessel: Its name (the flown vessel, or a kerbal on EVA).
+
+        Returns:
+            The experiments, in a stable order; empty when the vessel is
+            gone.
+        """
+
+    @abstractmethod
+    def run_experiment(self, vessel: str, key: str) -> None:
+        """Run one experiment of a vessel (the game may show its results).
+
+        Args:
+            vessel: Its name.
+            key: ``ExperimentState.key`` from a reading just made.
+
+        Raises:
+            GameUnavailableError: When the game refuses.
+        """
+
+    @abstractmethod
+    def close_covers(self, vessel: str, key: str) -> int:
+        """Close the doors or cover an experiment opened when it ran.
+
+        The SC-9001 Science Jr. opens its doors, the Mystery Goo its
+        cover; left open they face the air and the heat.
+
+        Args:
+            vessel: Its name.
+            key: ``ExperimentState.key`` of the experiment.
+
+        Returns:
+            How many doors or covers were closed.
+        """
+
+    @abstractmethod
+    def store_experiments(self, vessel: str) -> int:
+        """Collect every result of the vessel into its experiment storage units.
+
+        What the player does with "Collect All" on an Experiment Storage
+        Unit: the experiments are emptied, so the ones that can run again
+        (the crew report) are free for another place.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            How many storage units collected (0 without any).
+        """
+
+    @abstractmethod
+    def eva_crew(self, vessel: str) -> list[str]:
+        """Name the crew of a vessel that may go out on EVA.
+
+        Tourists never can; a rescued kerbal can. Crew first, in the
+        vessel's seat order, then the others.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            Full names of its crew members that are not tourists.
+        """
+
+    @abstractmethod
+    def crew(self, vessel: str) -> list[str]:
+        """Name everyone aboard a vessel.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            Full names; empty when the vessel is gone.
+        """
+
+    @abstractmethod
+    def go_eva(self, kerbal: str) -> str:
+        """Send a kerbal out of its vessel on EVA; the game switches to it.
+
+        Args:
+            kerbal: Full name.
+
+        Returns:
+            The name of the EVA vessel (the kerbal).
+
+        Raises:
+            GameUnavailableError: When the game refuses (time warp, no
+                hatch...).
+        """
+
+    @abstractmethod
+    def kerbal_hold(self) -> KerbalHold | None:
+        """Read how the active kerbal on EVA holds on.
+
+        Returns:
+            The state, or ``None`` when the active vessel is not a kerbal
+            on EVA.
+        """
+
+    @abstractmethod
+    def board(self) -> None:
+        """Climb the active kerbal into the part whose hatch it is at.
+
+        Raises:
+            GameUnavailableError: When it is not at a hatch or there is no
+                free seat.
+        """
+
+    @abstractmethod
+    def deploy_kerbal_chute(self) -> bool:
+        """Open the personal parachute of the active kerbal on EVA.
+
+        Returns:
+            Whether the game took the order.
+        """
+
+    @abstractmethod
+    def vessel_situation(self, vessel: str) -> str | None:
+        """Read the situation of any vessel, a kerbal left outside included.
+
+        Args:
+            vessel: Its name.
+
+        Returns:
+            The KSP situation in lower case, or ``None`` when it is gone
+            (boarded, recovered, destroyed).
         """
 
     @abstractmethod

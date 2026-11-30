@@ -4,9 +4,13 @@ Each flight accepts the tourism contracts of Kerbin (suborbital flights and
 orbits) that fill the craft, launches it with a pilot (taking turns) and
 the tourists, flies above the atmosphere (and into orbit when a tourist
 wants it), lands under parachutes, recovers the vessel and its debris and
-starts again. Ctrl+C asks it to stop once the flight under way has landed
-and been recovered (no more contracts are accepted); a second Ctrl+C stops
-it at once, leaving the vessel in flight to you.
+starts again. On the way it gathers the science that still pays (the
+craft's experiments, and the pilot's EVA report and surface sample when
+stepping out is safe: on the pad, in space, under the parachutes, on the
+ground); ``--no-science`` turns that off. Ctrl+C asks it to stop once the
+flight under way has landed and been recovered (no more contracts are
+accepted); a second Ctrl+C stops it at once, leaving the vessel in flight
+to you.
 
 Examples:
     See what the next flight would carry, without touching the game::
@@ -173,6 +177,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "the temperature it withstands; 0 = never (default: 80).")
     parser.add_argument("--min-throttle", type=float, default=0.1,
                         help="Lowest throttle the air limits may set (default: 0.1).")
+    parser.add_argument("--no-science", action="store_true",
+                        help="Gather no science. By default each flight runs the experiments "
+                             "that still pay (the craft's own, and the EVA report and surface "
+                             "sample of its pilot, or of a rescued kerbal, who steps out on the "
+                             "pad, in space, under the parachutes and on the ground when that "
+                             "is safe, holds on at the hatch and boards again).")
+    parser.add_argument("--min-science", type=float, default=1.0,
+                        help="Science points a subject must still pay to be worth a run "
+                             "(default 1).")
     parser.add_argument("--no-rcs", action="store_true",
                         help="Leave the RCS off (by default it is switched on from the launch "
                              "until the parachutes open, so the autopilot can use it).")
@@ -231,13 +244,18 @@ def format_summary(summary: FlightSummary) -> str:
         left = ("" if report.delta_v_orbit is None
                 else f", {report.delta_v_orbit:,.0f} m/s left {where}")
         orbit = f" (orbit {'reached' if report.reached_orbit else 'NOT reached'}{left})"
+    science = ""
+    if report.science:
+        # Paid by the recovery, so it shows in the science total too.
+        science = (f", science +{sum(r.science for r in report.science):,.1f} from "
+                   f"{len(report.science)} result(s)")
     return (
         f"Flight {summary.number} ({summary.pilot}, {summary.mission.label}): "
         f"{report.situation} after {report.max_altitude:,.0f} m{orbit}; hottest part "
         f"{report.ascent_heat:.0%} climbing, {report.reentry_heat:.0%} coming down; "
         f"{summary.delivered}/{summary.tourists} tourist(s) "
         f"delivered, {summary.completed}/{len(summary.contracts)} contract(s) completed"
-        f"{waiting}. Launch -{summary.launch_cost:,.0f}, contracts "
+        f"{waiting}{science}. Launch -{summary.launch_cost:,.0f}, contracts "
         f"+{summary.contract_rewards:,.0f}, recovery and other {summary.vessel_recovery:+,.0f}: "
         f"net {summary.net:+,.0f}; funds {summary.funds:,.0f}"
     )
@@ -286,7 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         brake_periapsis=args.brake_periapsis or None,
     )
     director = TourismFlightDirector(game, profile, rescue_port=game,
-                                     on_countdown=CountdownLine())
+                                     on_countdown=CountdownLine(),
+                                     science_port=None if args.no_science else game,
+                                     min_science=args.min_science)
     options = CampaignOptions(
         craft=args.craft,
         target_funds=args.funds_target if args.funds_target is not None else math.inf,
