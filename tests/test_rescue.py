@@ -213,6 +213,10 @@ class RescueSim:
         self.polls = 0
         self.ladder_released = False
         self.rcs: list[bool] = []
+        self.sas: list[bool] = []
+        self.spin = 0.03                      # rad/s left by the close-in
+        self.holding = False
+        self.grabs = 0
 
     # The flight's burn routine.
     def execute(self, burn: PlannedBurn) -> None:
@@ -228,7 +232,7 @@ class RescueSim:
                 # ``speed`` is the pod's velocity relative to the craft.
                 speed[i] -= self.aim[i] * push * seconds
                 position[i] += speed[i] * seconds
-        if self.eva:
+        if self.eva and not self.holding:
             for i in range(3):
                 self.kerbal_speed[i] += sum(self.JETPACK[k][i] * self.inputs[k]
                                             for k in range(3)) * seconds
@@ -275,15 +279,43 @@ class RescueSim:
         return (ring * math.sin(self.HATCH_ANGLE), self.HATCH_HEIGHT,
                 -ring * math.cos(self.HATCH_ANGLE))
 
+    # Whether the game counts the kerbal at the hatch only while it holds on
+    # (as seen in game: floating there, it offered to grab, not to board).
+    HATCH_NEEDS_HOLD = False
+    # How near a ladder (here only the hatch's) the kerbal can grab it.
+    GRAB_RANGE = 0.8
+
     def eva_state(self, vessel: str) -> EvaState | None:
         if not self.eva:
             return None
+        near = math.dist(self.kerbal, self._hatch()) < self.HATCH_REACH
         return EvaState(part_center=tuple(-c for c in self.kerbal), part_axis=(0.0, 1.0, 0.0),
                         part_radius=0.6, velocity=tuple(self.kerbal_speed),
-                        at_hatch=math.dist(self.kerbal, self._hatch()) < self.HATCH_REACH)
+                        at_hatch=near and (self.holding or not self.HATCH_NEEDS_HOLD),
+                        on_ladder=self.holding)
+
+    def grab_ladder(self) -> bool:
+        self.grabs += 1
+        if math.dist(self.kerbal, self._hatch()) < self.GRAB_RANGE:
+            # Holding on: the kerbal moves to the handhold and stops there.
+            self.holding = True
+            self.kerbal = list(self._hatch())
+            self.kerbal_speed = [0.0, 0.0, 0.0]
+        return self.holding
+
+    def set_sas(self, on: bool) -> None: self.sas.append(on)
+
+    def angular_speed(self) -> float:
+        # The SAS slows the craft down over a few readings.
+        if self.sas and self.sas[-1]:
+            self.spin *= 0.5
+        return self.spin
 
     def set_jetpack(self, on: bool) -> None: pass
-    def release_ladder(self) -> None: self.ladder_released = True
+
+    def release_ladder(self) -> None:
+        self.ladder_released = True
+        self.holding = False
     def free_command_seat(self, vessel: str) -> str | None: return "Mk1 Command Pod"
     def set_rcs(self, on: bool) -> None: self.rcs.append(on)
     def translate(self, right: float, forward: float, up: float) -> None:
@@ -339,6 +371,18 @@ def test_the_craft_meets_the_pod_and_the_kerbal_flies_aboard():
     assert sim.ladder_released
     # RCS off for the whole rescue, back on afterwards.
     assert sim.rcs == [False, True]
+    # The SAS steadied the craft for the EVA and was switched off after.
+    assert sim.sas == [True, False]
+    assert sim.spin < 0.002
+
+
+def test_a_hatch_that_needs_holding_on_is_boarded_after_grabbing(caplog):
+    caplog.set_level("INFO")
+    sim = _sim()
+    sim.HATCH_NEEDS_HOLD = True
+    assert _operation(sim).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
+    assert "Samlin Kerman" in sim.home_crew and not sim.notices
+    assert "grabbed a ladder" in caplog.text
 
 
 def test_a_hatch_off_the_middle_is_found_by_circling_at_other_heights(caplog):
@@ -346,6 +390,7 @@ def test_a_hatch_off_the_middle_is_found_by_circling_at_other_heights(caplog):
     sim = _sim()
     sim.HATCH_HEIGHT = 0.25                    # a little above the part's middle
     sim.HATCH_REACH = 0.15                     # and only counted right at it
+    sim.GRAB_RANGE = 0.0                       # with no handhold to catch on the way
     assert _operation(sim).pick_up(PLAN, "Cruise", spare_delta_v=500.0)
     assert "Samlin Kerman" in sim.home_crew and not sim.notices
     assert "trying 0.25 m" in caplog.text

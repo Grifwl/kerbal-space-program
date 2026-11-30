@@ -26,7 +26,12 @@ Learnt on the first real rescue: the RCS stays off during the rescue (when
 the craft turns with it on, the thrusters push it off its orbit); a seat
 is freed in the command pod first, as it surely has a hatch (a crew cabin
 may not); the kerbal lets go of the pod's ladder before deploying the
-jetpack; it circles close to the part's side, at several heights. When
+jetpack; it circles close to the part's side, at several heights. Later
+flights taught two more things: the craft kept turning while the kerbal
+looked for the hatch (the SAS now steadies it first, and holds it during
+the EVA), and floating by the hatch the game only offered to grab it, not
+to board (the kerbal now takes hold of a ladder within reach, boards if
+that puts it at the hatch and lets go to search on otherwise). When
 the EVA fails with the kerbal drifted far from the craft, the craft goes
 to fetch it and the EVA is tried again; only then is the player asked to
 bring the kerbal aboard by hand, and the operation waits until they
@@ -95,6 +100,19 @@ CIRCLING_STEP = math.radians(25.0)
 EVA_GAIN = 2.0
 # Real seconds between two warnings while the player boards by hand.
 MANUAL_WARNING_INTERVAL = 60.0
+# The craft is steady enough for the EVA below this, in rad/s (0.1 deg/s).
+STEADY_RATE = 0.002
+# Real seconds the SAS gets to steady the craft before the EVA goes ahead.
+STEADY_TIMEOUT = 60.0
+# The kerbal tries to grab a ladder within this of the ring, in metres.
+GRAB_REACH = 1.0
+# Real seconds between two attempts to grab a ladder.
+GRAB_INTERVAL = 1.0
+# Real seconds holding a ladder without reaching a hatch before letting go.
+LADDER_PATIENCE = 3.0
+# Real seconds after letting go of a ladder before grabbing again, so the
+# kerbal moves on round the part instead of catching the same ladder.
+REGRAB_DELAY = 6.0
 
 
 class RescueAborted(RuntimeError):
@@ -356,6 +374,7 @@ class RescueOperation:
             home: Name of the craft.
         """
         self._port.free_command_seat(home)
+        self._steady(home)
         try:
             self._eva(kerbal, home)
         except (EvaFailed, GameUnavailableError) as error:
@@ -365,7 +384,41 @@ class RescueOperation:
                 self._wait_for_boarding(kerbal, home)
         if self._port.active_vessel() != home:
             self._port.switch_to(home)
+        # The SAS held the craft still for the EVA; the flight steers it
+        # with the autopilot from here on.
+        self._port.set_sas(False)
         logger.info("%s is aboard %s", kerbal, home)
+
+    def _steady(self, home: str) -> None:
+        """Stop the craft turning before the kerbal looks for its hatch.
+
+        The close-in leaves the craft turning slowly (seen in game), and a
+        hatch that keeps moving is hard to catch. The SAS (stability assist)
+        is switched on and kept on during the EVA: it keeps holding the
+        craft while the game follows the kerbal, and against the kerbal's
+        bumps. A craft that does not steady in time is no reason to give
+        up: the EVA goes ahead anyway.
+
+        Args:
+            home: Name of the craft.
+        """
+        try:
+            if self._port.active_vessel() != home:
+                self._port.switch_to(home)
+            self._port.set_sas(True)
+            end = self._clock() + STEADY_TIMEOUT
+            rate = self._port.angular_speed()
+            while rate > STEADY_RATE and self._clock() < end:
+                self._sleep(0.5)
+                rate = self._port.angular_speed()
+        except GameUnavailableError as error:
+            logger.warning("Could not steady %s: %s", home, error)
+            return
+        if rate > STEADY_RATE:
+            logger.warning("%s still turns at %.2f deg/s; the EVA goes ahead", home,
+                           math.degrees(rate))
+        else:
+            logger.info("%s is steady (%.2f deg/s)", home, math.degrees(rate))
 
     def _fetch_and_retry(self, kerbal: str, home: str) -> bool:
         """Fly the craft to a kerbal that drifted away, then try the EVA again.
@@ -425,6 +478,9 @@ class RescueOperation:
         last_report = -math.inf
         # Circling: the angle swept on the ring so far, and the ring height.
         swept, ring_index, last_angle = 0.0, 0, None
+        # Ladders: when one was last tried, when one was let go, and since
+        # when the kerbal holds the present one.
+        last_grab, released, holding_since = -math.inf, -math.inf, None
         try:
             while self._clock() < end:
                 state = self._port.eva_state(home)
@@ -434,10 +490,28 @@ class RescueOperation:
                     raise EvaFailed(f"{home} has no free seat, or the kerbal is not on EVA")
                 if state.at_hatch:
                     self._port.translate(0.0, 0.0, 0.0)
-                    self._port.board()
-                    self._sleep(2.0)
-                    if kerbal in self._port.crew(home):
+                    if self._try_board(kerbal, home):
                         return
+                    if not state.on_ladder and self._port.grab_ladder():
+                        # Floating at the hatch, the game wants it held first.
+                        logger.info("EVA: %s holds on at the hatch", kerbal)
+                        holding_since = self._clock()
+                        continue
+                if state.on_ladder:
+                    # Holding on beside the part but not at a hatch: wait a
+                    # moment (the game may count it at the hatch once it
+                    # settles), then let go and search on.
+                    self._port.translate(0.0, 0.0, 0.0)
+                    if holding_since is None:
+                        holding_since = self._clock()
+                    if self._clock() - holding_since >= LADDER_PATIENCE:
+                        logger.info("EVA: this ladder is not by a hatch; letting go")
+                        self._port.release_ladder()
+                        self._port.set_jetpack(True)
+                        released, holding_since = self._clock(), None
+                    self._sleep(self._interval)
+                    continue
+                holding_since = None
                 ring = state.part_radius + EVA_CLEARANCE
                 height = EVA_RING_HEIGHTS[ring_index % len(EVA_RING_HEIGHTS)]
                 near = ring_target(state.part_center, state.part_axis, ring, 0.0, height)
@@ -446,6 +520,16 @@ class RescueOperation:
                                 _norm(state.velocity))
                     last_report = self._clock()
                 on_ring = _norm(near) < ON_RING
+                now = self._clock()
+                if (_norm(near) < GRAB_REACH and now - last_grab >= GRAB_INTERVAL
+                        and now - released >= REGRAB_DELAY):
+                    # Near the part's side: hold on to a ladder within reach,
+                    # if any; the next reading tells whether it is a hatch.
+                    last_grab = now
+                    if self._port.grab_ladder():
+                        logger.info("EVA: %s grabbed a ladder", kerbal)
+                        self._port.translate(0.0, 0.0, 0.0)
+                        continue
                 advance = CIRCLING_STEP if on_ring else 0.0
                 if on_ring:
                     # Count the lap; after a whole one, try another height.
@@ -465,6 +549,25 @@ class RescueOperation:
         finally:
             self._port.translate(0.0, 0.0, 0.0)
         raise EvaFailed(f"no hatch reached in {self._eva_timeout:.0f} s")
+
+    def _try_board(self, kerbal: str, home: str) -> bool:
+        """Board through the hatch the kerbal is at.
+
+        Args:
+            kerbal: Full name.
+            home: Name of the craft.
+
+        Returns:
+            True with the kerbal aboard; False when the game refused (it
+            may want the kerbal to hold on first) or it did not happen.
+        """
+        try:
+            self._port.board()
+        except GameUnavailableError as error:
+            logger.info("EVA: boarding refused (%s)", error)
+            return False
+        self._sleep(2.0)
+        return kerbal in self._port.crew(home)
 
     def _calibrate(self, home: str) -> tuple[Vector, Vector, Vector]:
         """Measure how each jetpack control pushes the kerbal.

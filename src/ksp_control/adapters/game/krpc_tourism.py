@@ -1156,6 +1156,7 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
                 part_radius=float(radius),
                 velocity=tuple(space_center.transform_direction(relative, inertial, frame)),
                 at_hatch=kerbal.control.airlock is not None,
+                on_ladder=kerbal.control.ladder is not None,
             )
 
         return self._call(read)
@@ -1179,6 +1180,54 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort):
                 control.release_ladder()
 
         self._call(act)
+
+    def grab_ladder(self) -> bool:
+        """Make the active kerbal take hold of the ladder beside it.
+
+        Returns:
+            True when it holds a ladder afterwards.
+        """
+        def act(conn: Any) -> bool:
+            control = conn.space_center.active_vessel.control
+            if control.ladder is None:
+                try:
+                    control.grab_ladder()
+                except RECOVERABLE_ERRORS as error:
+                    # No ladder within reach: an ordinary answer while the
+                    # kerbal searches round the part, unless the link broke.
+                    if is_connection_problem(error):
+                        raise
+                    return False
+            return control.ladder is not None
+
+        return bool(self._call(act))
+
+    def set_sas(self, on: bool) -> None:
+        """Switch the SAS of the active vessel on (stability assist) or off.
+
+        Args:
+            on: True to switch it on.
+        """
+        def write(conn: Any) -> None:
+            control = conn.space_center.active_vessel.control
+            control.sas = bool(on)
+            if on:
+                control.sas_mode = conn.space_center.SASMode.stability_assist
+
+        self._call(write)
+
+    def angular_speed(self) -> float:
+        """Read how fast the active vessel turns.
+
+        Returns:
+            Its angular speed, in radians per second.
+        """
+        def read(conn: Any) -> float:
+            vessel = conn.space_center.active_vessel
+            spin = vessel.angular_velocity(vessel.orbit.body.non_rotating_reference_frame)
+            return math.sqrt(sum(float(c) ** 2 for c in spin))
+
+        return float(self._call(read))
 
     def free_command_seat(self, vessel: str) -> str | None:
         """Make room in the vessel's command pod for a kerbal to board.
@@ -1585,11 +1634,11 @@ def _is_command(part: Any) -> bool:
 def _find_vessel(conn: Any, name: str, seen: dict[str, Any] | None = None) -> Any:
     """Find a vessel of the game by name.
 
-    ``SpaceCenter.vessels`` leaves out a kerbal on EVA that is not loaded
-    (seen in game, beyond the 2.3 km physics range), though the vessel
+    ``SpaceCenter.vessels`` leaves out a kerbal on EVA (seen in game, both
+    beyond the 2.3 km physics range and 27 m away), though the vessel
     still exists and can be read. So vessels the adapter got hold of
-    earlier (``seen``: the kerbal sent out on EVA), the targeted one and
-    the active one are looked at too.
+    earlier (``seen``: the kerbal sent out on EVA), the targeted one, the
+    active one and a kerbal of the roster by that name are looked at too.
 
     Args:
         conn: kRPC client.
@@ -1608,4 +1657,11 @@ def _find_vessel(conn: Any, name: str, seen: dict[str, Any] | None = None) -> An
     for extra in (space_center.target_vessel, space_center.active_vessel):
         if extra is not None and str(extra.name) == name:
             return extra
+    # A kerbal on EVA was left out of ``SpaceCenter.vessels`` even loaded,
+    # 27 m from the craft (seen in game); the roster still leads to it,
+    # through the part that is the kerbal itself.
+    kerbal = space_center.get_kerbal(name)
+    part = kerbal.part if kerbal is not None else None
+    if part is not None and str(part.vessel.name) == name:
+        return part.vessel
     return None

@@ -1043,6 +1043,9 @@ class EvaState:
             in m/s.
         at_hatch: Whether the game reports the kerbal at a hatch it can
             board through.
+        on_ladder: Whether the kerbal holds a ladder or a handhold. Floating
+            by a hatch, the game offered only to grab it, not to board (seen
+            in game): the kerbal boards once it holds on.
     """
 
     part_center: tuple[float, float, float]
@@ -1050,6 +1053,7 @@ class EvaState:
     part_radius: float
     velocity: tuple[float, float, float]
     at_hatch: bool
+    on_ladder: bool = False
 
 
 class RescuePort(ABC):
@@ -1260,6 +1264,31 @@ class RescuePort(ABC):
 
         A kerbal leaving a pod climbs out onto its ladder, where the jetpack
         cannot be deployed.
+        """
+
+    @abstractmethod
+    def grab_ladder(self) -> bool:
+        """Make the active kerbal on EVA take hold of the ladder beside it.
+
+        Returns:
+            True when it holds a ladder afterwards; False when there was
+            none within reach (or the game refused), which is no error.
+        """
+
+    @abstractmethod
+    def set_sas(self, on: bool) -> None:
+        """Switch the SAS of the active vessel on (stability assist) or off.
+
+        Args:
+            on: True to switch it on.
+        """
+
+    @abstractmethod
+    def angular_speed(self) -> float:
+        """Read how fast the active vessel turns.
+
+        Returns:
+            Its angular speed, in radians per second.
         """
 
     @abstractmethod
