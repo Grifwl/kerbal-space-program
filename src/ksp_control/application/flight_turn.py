@@ -358,7 +358,7 @@ class FlightTurn:
                 if not may_command(scene, active, mine, state.parked_vessels(), set(state.left)):
                     # The player is busy: the turn goes back to the others.
                     self._port.release()
-                    self._warn(vessel, paused)
+                    self._warn(vessel, paused, on_ground)
                     self._sleep(self._poll)
                     continue
                 if paused:
@@ -423,18 +423,22 @@ class FlightTurn:
             logger.info(text)
         return text
 
-    def _warn(self, vessel: str, paused: bool) -> None:
+    def _warn(self, vessel: str, paused: bool, on_ground: bool = False) -> None:
         """Ask the player, now and then, to let the script have its vessel.
 
         Args:
-            vessel: The vessel waiting.
+            vessel: The vessel waiting (on the ground: what waits, such as
+                ``Launch of Sonda``).
             paused: Whether the game is paused (the alarm's pause stays).
+            on_ground: Nothing in flight yet: only the space center (or
+                the tracking station) lets the script go on.
         """
         if self._clock() - self._last_warning < self._warning_interval:
             return
         self._last_warning = self._clock()
-        message = (f"{vessel} has to go on: switch to it, or go to the space center and the "
-                   f"{self.script} script will take over"
+        where = ("go to the space center" if on_ground
+                 else "switch to it, or go to the space center")
+        message = (f"{vessel} has to go on: {where} and the {self.script} script will take over"
                    + (" (the game stays paused for you)" if paused else ""))
         logger.warning(message)
         self._game.show(Notice(message, NoticeLevel.WARNING, NoticePlacement.BANNER, 10.0))
