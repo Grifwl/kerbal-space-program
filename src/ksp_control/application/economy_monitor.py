@@ -29,6 +29,7 @@ from ksp_control.domain.model import (
     EventKind,
     GameSnapshot,
     LedgerEvent,
+    Resources,
     ResourceSample,
 )
 
@@ -118,6 +119,11 @@ class EconomyMonitorService:
         # back in time (a revert or an older save loaded).
         last = repository.last_sample()
         self._latest_ut: float | None = None if last is None else last.universal_time
+        # Balances of the latest reading accepted, and the game time of the
+        # first reading that showed one of them suddenly at zero (see
+        # ``_suspicious_zero``).
+        self._last_balances: Resources | None = None if last is None else last.resources
+        self._zeroed_since: float | None = None
         self._last_read_contracts: ContractBook | None = None
         # Objectives already paid, kept across restarts: kRPC does not always
         # flag paid objectives as completed, and a completion must not pay
@@ -153,14 +159,14 @@ class EconomyMonitorService:
                 self._status = MonitorStatus(False, str(error), now)
                 return []
 
-            # While a scene loads KSP may report every balance as zero for an
-            # instant (seen 2026-11-29 when a flight was reverted to the VAB).
-            # A career never really has funds, science and reputation all at
-            # zero once it had any of them, so such a reading is dropped
-            # altogether: not diffed (it would invent huge losses and gains)
-            # and not stored (it would draw a dip to zero on the charts).
-            if self._previous is not None and _blank(snapshot) and not _blank(self._previous):
-                logger.debug("Ignoring a reading with every balance at zero (scene loading)")
+            # While a scene loads KSP may report a balance as zero for an
+            # instant: all three at once (seen 2026-11-29 when a flight was
+            # reverted to the VAB) or only the funds (seen 2026-11-30 while
+            # loading a launch). Such a reading is dropped altogether: not
+            # diffed (it would invent huge losses and gains) and not stored
+            # (it would draw a dip to zero on the charts).
+            if self._suspicious_zero(snapshot):
+                logger.debug("Ignoring a reading with a balance suddenly at zero (scene loading)")
                 return []
 
             # Back in time: a flight reverted (to the launch or the editor) or
@@ -361,6 +367,51 @@ class EconomyMonitorService:
             return False
         return True
 
+    def _suspicious_zero(self, snapshot: GameSnapshot) -> bool:
+        """Decide whether a reading shows a balance falsely dropped to zero.
+
+        A balance at exactly zero when the previous reading had something is
+        almost certainly a value read while a scene was loading. It is not
+        rejected forever, though: a real zero (all the science spent, say)
+        is accepted once it holds for ``ZERO_CONFIRMATION`` game seconds.
+        Game time is used instead of a number of polls because the game
+        time stands still while a scene loads, so a transient reading never
+        confirms itself, however many polls it lasts.
+
+        Args:
+            snapshot: The new reading.
+
+        Returns:
+            True when the reading must be ignored.
+        """
+        reference = self._last_balances
+        current = snapshot.resources
+        pairs = (
+            (current.funds, reference.funds),
+            (current.science, reference.science),
+            (current.reputation, reference.reputation),
+        ) if reference is not None else ()
+        # After going back in time (a revert or a load) a balance may really
+        # be back at zero, e.g. the reputation of a young career: compared
+        # with the reading before the jump, only "everything at zero" (which
+        # a career never has once it had something) still gives it away.
+        went_back = (self._latest_ut is not None
+                     and snapshot.universal_time < self._latest_ut - REWIND_TOLERANCE)
+        if went_back:
+            zeroed = (all(now == 0 for now, _ in pairs)
+                      and any(before != 0 for _, before in pairs))
+        else:
+            zeroed = any(now == 0 and before != 0 for now, before in pairs)
+        if zeroed:
+            if self._zeroed_since is None:
+                self._zeroed_since = snapshot.universal_time
+            if snapshot.universal_time - self._zeroed_since < ZERO_CONFIRMATION:
+                return True
+            logger.info("A balance stayed at zero: accepted as real")
+        self._zeroed_since = None
+        self._last_balances = current
+        return False
+
     def _should_store(self, sample: ResourceSample) -> bool:
         """Decide whether a sample adds information to the history.
 
@@ -386,18 +437,9 @@ class EconomyMonitorService:
 # going back in time (readings of one moment can differ a little).
 REWIND_TOLERANCE = 1.0
 
-
-def _blank(snapshot: GameSnapshot) -> bool:
-    """Tell whether a reading has every balance at exactly zero.
-
-    Args:
-        snapshot: The reading.
-
-    Returns:
-        True when funds, science and reputation are all zero.
-    """
-    resources = snapshot.resources
-    return resources.funds == 0 and resources.science == 0 and resources.reputation == 0
+# Game seconds a balance must stay at zero before such a reading is believed
+# (shorter-lived zeros are readings taken while a scene was loading).
+ZERO_CONFIRMATION = 30.0
 
 
 def _describe(snapshot: GameSnapshot) -> str:

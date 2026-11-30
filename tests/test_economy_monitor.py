@@ -100,6 +100,51 @@ def test_a_reading_with_every_balance_at_zero_is_dropped():
     assert all(s.resources.funds > 0 for s in repository.list_samples())
 
 
+def test_a_reading_with_only_the_funds_at_zero_is_dropped():
+    """Loading a launch may read funds 0 alone: no fake expense and income."""
+    from dataclasses import replace
+
+    from tests.test_ledger import snap
+
+    def frozen(step, *args, **kwargs):
+        # The game time stands still while the scene loads.
+        return replace(snap(step, *args, **kwargs), universal_time=100.0)
+
+    script = [
+        snap(0, 5_193_347, 138.4, 499.6),
+        frozen(1, 5_193_347, 138.4, 499.6, scene=GameScene.UNKNOWN),
+        frozen(2, 0, 138.4, 499.6, scene=GameScene.UNKNOWN),
+        frozen(3, 0, 138.4, 499.6, scene=GameScene.UNKNOWN),
+        frozen(4, 5_193_347, 138.4, 499.6, scene=GameScene.FLIGHT, vessel="Passatgers"),
+    ]
+    repository = SqliteEconomyRepository(":memory:")
+    service = EconomyMonitorService(ScriptedTelemetry(script), repository)
+    for _ in script:
+        service.poll_once()
+    assert repository.list_events() == []
+    assert all(s.resources.funds > 0 for s in repository.list_samples())
+
+
+def test_a_balance_that_stays_at_zero_is_accepted():
+    """A real zero (all the science spent) is booked once it holds a while."""
+    from tests.test_ledger import snap
+
+    script = [
+        snap(0, 100_000, 160, 50),
+        snap(1, 100_000, 160, 50),
+        snap(2, 100_000, 0, 50),
+        snap(3, 100_000, 0, 50),
+        snap(4, 100_000, 0, 50),
+    ]
+    repository = SqliteEconomyRepository(":memory:")
+    service = EconomyMonitorService(ScriptedTelemetry(script), repository)
+    for _ in script:
+        service.poll_once()
+    events = repository.list_events()
+    assert [e.delta.science for e in events] == [-160]
+    assert repository.last_sample().resources.science == 0
+
+
 def test_a_revert_discards_what_came_after_it():
     """Revert to the editor: the flight's records go, nothing fake is booked."""
     from dataclasses import replace
