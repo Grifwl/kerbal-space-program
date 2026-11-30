@@ -2161,10 +2161,11 @@ class SatelliteGamePort(ABC):
 
     @abstractmethod
     def set_alarm(self, ut: float, title: str, description: str) -> None:
-        """Create a game alarm linked to the active vessel.
+        """Create a game alarm linked to the active vessel (if any).
 
         When it goes off the game pauses, plays the alarm sound and shows
         the message, so a player who is not watching does not miss it.
+        Outside the flight scene it is linked to no vessel.
 
         Args:
             ut: Universal time when it goes off.

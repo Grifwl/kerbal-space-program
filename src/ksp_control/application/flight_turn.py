@@ -38,6 +38,11 @@ script, against the game and the shared turn:
 
   The caller then plans its maneuver again from the real orbit: waiting
   for the turn may have taken it past the moment it planned for.
+
+  With ``on_ground`` there is no vessel yet (a launch window hours away):
+  the entry parked is only a label, time is warped while nobody plays (the
+  space center, the tracking station or a vessel left by a script), and
+  the script gets the turn back without switching anywhere.
 * ``release``: give the turn up, optionally leaving the script's vessel
   active in orbit for others to switch away from.
 """
@@ -292,14 +297,17 @@ class FlightTurn:
 
     def wait_for(self, vessel: str, alarm_ut: float, alarm_prefix: str, *,
                  is_own: Callable[[str], bool] | None = None,
-                 cancelled: Callable[[], bool] | None = None, warp: bool = True) -> bool:
+                 cancelled: Callable[[], bool] | None = None, warp: bool = True,
+                 on_ground: bool = False) -> bool:
         """Wait for an alarm without holding the turn, then take command back.
 
         The caller sets the alarm (its title starting with
         ``alarm_prefix``); this removes it when the time comes.
 
         Args:
-            vessel: The vessel to command afterwards, in a stable orbit.
+            vessel: The vessel to command afterwards, in a stable orbit;
+                with ``on_ground``, only a label for the wait (``Launch of
+                Sonda``), never switched to.
             alarm_ut: Universal time of the alarm.
             alarm_prefix: Start of the titles of the script's alarms.
             is_own: Tells whether a vessel belongs to the script (the
@@ -307,14 +315,19 @@ class FlightTurn:
             cancelled: Gives the wait up when it returns True: the vessel
                 is no longer parked, the alarms stay for the player.
             warp: Warp time towards the alarm while the vessel is active
-                and nobody holds the turn.
+                (on the ground: while nobody plays) and nobody holds the
+                turn.
+            on_ground: Nothing in flight yet: no vessel to switch to.
 
         Returns:
-            True holding the turn with ``vessel`` active and the game
+            True holding the turn with ``vessel`` active (on the ground:
+            with the player where a launch may start) and the game
             running; False when cancelled.
         """
         def own(name: str | None) -> bool:
             """Whether a vessel is the script's."""
+            if on_ground:
+                return False
             return name is not None and (name == vessel or (is_own is not None and is_own(name)))
 
         self._port.park(vessel, alarm_ut, alarm_prefix)
@@ -349,7 +362,11 @@ class FlightTurn:
                 state = self._port.state()
                 holder = state.holder
                 if now < alarm_ut:
-                    if warp and not paused and holder is None and own(active):
+                    # On the ground the warp goes on while nobody plays.
+                    idle = on_ground and (
+                        scene in (GameScene.SPACE_CENTER, GameScene.TRACKING_STATION)
+                        or (active is not None and active in state.left))
+                    if warp and not paused and holder is None and (own(active) or idle):
                         rate = countdown_warp_factor(alarm_ut - now, self._game.max_rails_warp(),
                                                      reaction=2.0 * self._poll)
                         self._game.set_rails_warp(rate)
@@ -374,8 +391,8 @@ class FlightTurn:
                     noted = self._note(noted, f"Waiting for the turn: {_describe(ahead)}")
                     self._sleep(self._poll)
                     continue
-                if not may_command(scene, active, {vessel} | ({active} if own(active) else set()),
-                                   state.parked_vessels(), set(state.left)):
+                mine = set() if on_ground else {vessel} | ({active} if own(active) else set())
+                if not may_command(scene, active, mine, state.parked_vessels(), set(state.left)):
                     # The player is busy: the turn goes back to the others.
                     self._port.release()
                     self._warn(vessel, paused)
@@ -402,7 +419,7 @@ class FlightTurn:
                     self._game.remove_alarms(alarm_prefix)
                 else:
                     self._game.remove_alarms(alarm_prefix)
-                if active != vessel:
+                if not on_ground and active != vessel:
                     logger.info("Taking command of %s", vessel)
                     self._game.switch_to(vessel)
                 self._port.unpark(vessel)
@@ -453,8 +470,8 @@ class FlightTurn:
         if self._clock() - self._last_warning < self._warning_interval:
             return
         self._last_warning = self._clock()
-        message = (f"{vessel} has to maneuver: switch to it, or go to the space center and the "
-                   f"{self.script} script will take it"
+        message = (f"{vessel} has to go on: switch to it, or go to the space center and the "
+                   f"{self.script} script will take over"
                    + (" (the game stays paused for you)" if paused else ""))
         logger.warning(message)
         self._game.show(Notice(message, NoticeLevel.WARNING, NoticePlacement.BANNER, 10.0))

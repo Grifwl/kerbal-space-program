@@ -1077,7 +1077,11 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
         return self._call(read)
 
     def set_alarm(self, ut: float, title: str, description: str) -> None:
-        """Create a game alarm linked to the active vessel.
+        """Create a game alarm linked to the active vessel, if there is one.
+
+        Outside the flight scene (a launch window awaited from the space
+        center) the alarm is linked to no vessel. Both kRPC calls take the
+        seconds from now.
 
         Args:
             ut: Universal time when it goes off.
@@ -1087,8 +1091,12 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
         def act(conn: Any) -> None:
             space_center = conn.space_center
             seconds = max(1.0, float(ut) - float(space_center.ut))
-            alarm = space_center.AlarmManager.add_vessel_alarm(
-                seconds, space_center.active_vessel, title, description)
+            vessel = space_center.active_vessel  # None outside the flight scene
+            manager = space_center.AlarmManager
+            if vessel is None:
+                alarm = manager.add_alarm(seconds, title, description)
+            else:
+                alarm = manager.add_vessel_alarm(seconds, vessel, title, description)
             # Pause the game, ring and show the message: the player may not
             # be watching. Each setting is tried on its own, so one the game
             # refuses does not lose the others (nor the alarm).

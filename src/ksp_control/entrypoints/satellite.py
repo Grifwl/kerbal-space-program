@@ -15,9 +15,10 @@ warns and waits). With --no-wait it stops instead and leaves the burns to
 you.
 
 The orbit is read from the contract text; nothing is read from or written
-to the save files. Contracts whose orbit is so eccentric (above 0.05) that
-the game checks where the periapsis lies are left aside: the text does not
-say where it should be.
+to the save files. On orbits so eccentric (above 0.05) that the game
+checks where the periapsis lies, the apoapsis burn waits for the point
+where the periapsis must be, as the contract text gives it; contracts
+whose text does not say are left aside.
 
 While it waits for the launch window, a countdown runs on the game screen
 and in the terminal (time warp slows down as the moment nears).

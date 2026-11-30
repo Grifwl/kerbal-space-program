@@ -45,6 +45,7 @@ from ksp_control.domain.satellite import (
     find_probe,
     format_countdown,
     mission_step,
+    move_offers,
     orbit_deviation,
     plan_trim,
     launch_heading,
@@ -264,9 +265,65 @@ def test_the_argument_of_periapsis_is_not_the_periapsis():
     notes = ("\nEspecificaciones de la Órbita:\nApoapsis: 25,523,438 metros\n"
              "Periapsis: 22,912,421 metros\nInclinación: 22.7 metros\n\n"
              "Longitud del Nodo Ascendente: 311.6 grados\nArgumento del Periapsis: 333.9 grados")
-    assert parse_orbit_text(notes) == TargetOrbit(25_523_438.0, 22_912_421.0, 22.7, 311.6)
+    assert parse_orbit_text(notes) == TargetOrbit(25_523_438.0, 22_912_421.0, 22.7, 311.6,
+                                                  333.9)
     english = NOTES_EN + "\nArgument of Periapsis: 90 degrees"
     assert parse_orbit_text(english).periapsis == 9_937_672.0
+    assert parse_orbit_text(english).argument_of_periapsis == 90.0
+    assert parse_orbit_text(NOTES_EN).argument_of_periapsis is None
+
+
+# The polar contract seen in game on 2026-11-30 (eccentricity 0.68).
+POLAR = TargetOrbit(52_976_460.0, 9_675_458.0, 90.0, 116.2, 227.1)
+
+
+def test_the_polar_contract_is_read_with_its_argument_of_periapsis():
+    notes = ("Especificaciones de la Órbita:\nApoapsis: 52,976,460 metros\n"
+             "Periapsis: 9,675,458 metros\nInclinación: 90 metros\n\n"
+             "Longitud del Nodo Ascendente: 116.2 grados\nArgumento del Periapsis: 227.1 grados")
+    assert parse_orbit_text(notes) == POLAR
+
+
+def test_an_eccentric_orbit_is_flyable_when_the_text_says_where_its_periapsis_is():
+    assert POLAR.checks_periapsis(RADIUS) and POLAR.flyable(RADIUS)
+    unknown = TargetOrbit(POLAR.apoapsis, POLAR.periapsis, 90.0, 116.2)
+    assert not unknown.flyable(RADIUS)
+    # The direction lies in the plane, argPe past the ascending node.
+    direction = POLAR.periapsis_direction()
+    node = (math.cos(math.radians(116.2)), math.sin(math.radians(116.2)), 0.0)
+    assert sum(a * b for a, b in zip(direction, POLAR.normal())) == pytest.approx(0.0, abs=1e-12)
+    assert math.degrees(math.acos(sum(a * b for a, b in zip(direction, node)))) == \
+        pytest.approx(360.0 - 227.1)
+    assert direction[2] < 0      # 227° past the ascending node: south of the equator
+
+
+def test_the_transfer_puts_the_periapsis_where_the_contract_wants_it():
+    parking = circular(80_000.0, 90.0, 116.2, epoch=0.0)
+    raise_apoapsis, raise_periapsis = plan_transfer(parking, 100.0, POLAR, RADIUS)
+    assert 100.0 <= raise_apoapsis.ut < 100.0 + parking.period
+    final = orbit_after(orbit_after(parking, raise_apoapsis), raise_periapsis)
+    deviation = orbit_deviation(final, POLAR, RADIUS)
+    assert deviation.periapsis_direction is not None and deviation.periapsis_direction < 0.002
+    assert deviation.periapsis < 0.001 and deviation.apoapsis < 0.001
+    # Whole laps later the periapsis lands in the same place.
+    later = [PlannedBurn(b.label, b.ut + 3 * parking.period, b.prograde)
+             for b in (raise_apoapsis, raise_periapsis)]
+    final = orbit_after(orbit_after(parking, later[0]), later[1])
+    assert orbit_deviation(final, POLAR, RADIUS).periapsis_direction < 0.002
+
+
+def test_a_near_circular_orbit_still_transfers_at_once():
+    parking = circular(80_000.0, TARGET.inclination, TARGET.longitude_of_ascending_node)
+    with_argument = TargetOrbit(TARGET.apoapsis, TARGET.periapsis, TARGET.inclination,
+                                TARGET.longitude_of_ascending_node, 45.0)
+    assert plan_transfer(parking, 100.0, with_argument, RADIUS)[0].ut == 100.0
+    assert orbit_deviation(parking, with_argument, RADIUS).periapsis_direction is None
+
+
+def test_no_move_to_an_orbit_whose_periapsis_the_game_checks():
+    offer = SatelliteContract("m", "Move", ContractStatus.OFFERED, 50_000, "Kerbin", POLAR,
+                              moves="Sonda Jane Roe")
+    assert move_offers([offer], RADIUS, {"Sonda Jane Roe"}) == []
 
 
 def test_text_without_an_orbit_is_not_an_orbit():
@@ -366,7 +423,12 @@ class FakeGame(SatelliteGamePort):
         self.set_alarms = [a for a in self.set_alarms if not a[1].startswith(title_prefix)]
         return before - len(self.set_alarms)
 
-    def scene(self) -> GameScene: return self.current_scene
+    def scene(self) -> GameScene:
+        # The flight scene always has a vessel: before any launch the
+        # player is in the space center.
+        if self.current_scene is GameScene.FLIGHT and self.active is None:
+            return GameScene.SPACE_CENTER
+        return self.current_scene
 
     def active_vessel(self) -> str | None:
         return self.active if self.current_scene is GameScene.FLIGHT else None
@@ -556,6 +618,41 @@ def test_while_another_script_flies_the_mission_waits_for_the_turn():
     assert result.executed[-1].label == RAISE_PERIAPSIS
 
 
+def test_a_far_launch_window_is_waited_for_with_an_alarm_and_the_turn_free():
+    game = FakeGame([contract("polar", ContractStatus.OFFERED, 208_869, target=POLAR)],
+                    current_scene=GameScene.SPACE_CENTER)
+    board = MemoryTurnBoard()
+    seen = {"free": False, "alarm": None}
+
+    def player(sim: FakeGame) -> None:
+        state = board.state
+        if not sim.launched and state.holder is None and any(
+                p.doing == "Launch of Sonda v1" for p in state.parked):
+            seen["free"] = True              # another script could fly now
+        for ut, title in sim.set_alarms:
+            if title == "Launch of Sonda v1: launch window":
+                seen["alarm"] = ut
+        _alarm_pauses(sim)
+
+    run, director = mission(game, player=player, board=board)
+    # More than an hour, plus the alarm's lead, away.
+    assert run.preview().window.ut - game.now > 3600.0 + 900.0
+    result = run.run()
+    assert result.accepted and game.launched == ["Sonda Jane Roe"]
+    assert seen["free"] and seen["alarm"] is not None
+    (window_ut, _), = director.off_pad
+    assert seen["alarm"] == pytest.approx(window_ut - 900.0, abs=1.0)
+    assert not any(t.startswith("Launch of") for _, t in game.set_alarms)  # removed
+
+
+def test_without_the_turn_a_far_window_is_waited_for_as_before():
+    game = FakeGame([contract("polar", ContractStatus.OFFERED, 208_869, target=POLAR)])
+    run, director = mission(game)
+    run.run()
+    assert not any(t.startswith("Launch of") for _, t in game.set_alarms)
+    assert game.launched == ["Sonda Jane Roe"]
+
+
 def test_with_the_turn_no_launch_while_the_player_flies_another_vessel():
     game = FakeGame([contract("c1", ContractStatus.OFFERED, 300_000)],
                     active="Some other rocket")
@@ -714,6 +811,17 @@ def test_no_sun_turn_while_the_player_flies_another_vessel():
     director.execute = execute
     run.run()
     assert director.sun_turns == []
+
+
+def test_a_polar_eccentric_contract_is_flown_to_its_periapsis_direction():
+    game = FakeGame([contract("polar", ContractStatus.OFFERED, 208_869, target=POLAR)])
+    run, director = mission(game)
+    result = run.run()
+    assert result.scheduled == () and result.executed[-1].label == RAISE_PERIAPSIS
+    heading, _ = director.ascents[0]
+    assert heading == pytest.approx(355.6, abs=1.0) or heading == pytest.approx(184.4, abs=1.0)
+    deviation = orbit_deviation(game.orbit, POLAR, RADIUS)
+    assert deviation.worst < 0.01, deviation.describe()
 
 
 def test_a_long_threshold_executes_every_burn():

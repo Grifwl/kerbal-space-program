@@ -4,11 +4,18 @@ Steps (see ``domain.satellite`` for the orbital mechanics):
 
 1. **Contract**: an accepted satellite contract around the body is flown
    first; only without one is the best offered contract accepted. Its
-   orbit comes from the contract text, and must not be so eccentric that
-   the game checks where its periapsis lies (the text does not say).
+   orbit comes from the contract text; when it is so eccentric that the
+   game checks where its periapsis lies, the text must say where (the
+   argument of periapsis), and the apoapsis burn waits for that point.
 2. **Launch window**: the next time the launch site passes under the
    target plane. Game alarms that would go off before the launch (plus a
-   margin for the climb) stop the mission before anything happens.
+   margin for the climb) stop the mission before anything happens. With
+   a shared flight turn and a window further than ``alarm_threshold``
+   (plus ``LAUNCH_ALARM_LEAD``), the contract is accepted, a game alarm
+   is set ``LAUNCH_ALARM_LEAD`` before the window and the turn is given
+   up meanwhile (``FlightTurn.wait_for`` on the ground), so the other
+   scripts may fly; when it goes off, the window is worked out again and
+   the launch goes on.
 3. **Launch**: the craft is launched and renamed after an invented person
    ("Sonda John Doe"), different from every other vessel, and its design
    is recorded for the economy monitor.
@@ -178,6 +185,9 @@ MAX_ROOM_TRIES = 5
 # Game seconds between now and the earliest launch: the launch itself
 # (loading the flight scene) takes a while.
 LAUNCH_PREPARATION = 120.0
+# Game seconds before a far launch window at which its alarm goes off:
+# time to take the turn back, wait off the pad and roll out.
+LAUNCH_ALARM_LEAD = 900.0
 # Earliest burn after the previous step, in game seconds: time to turn.
 BURN_LEAD = 90.0
 # Real seconds KSP is given to update the predicted path after a node is
@@ -417,17 +427,33 @@ class SatelliteMission:
             self._make_room(f"resuming {probe}", options.alarm_threshold + TURN_SLACK)
             return self._resume(contract, probe, rotation.radius)
 
-        window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
-        for _ in range(MAX_ROOM_TRIES):
-            # Held from now until the probe parks: the wait for the window,
-            # the climb and the burns near enough to fly at once.
-            wait = (window.ut - rotation.ut) if window is not None else LAUNCH_PREPARATION
-            duration = wait + CLIMB_TIME + options.alarm_threshold
-            if self._turn is None or self._turn.parked_before(rotation.ut + duration) is None:
-                break
-            self._make_room(f"launching {options.craft}", duration)
-            rotation = self._game.body_rotation(options.body)
+        accepted = False
+        while True:
             window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
+            if self._far_window(window, rotation.ut):
+                # Waited for with an alarm, without the turn: the checks
+                # below are made once the window is near. A player in the
+                # middle of another flight is told so at once, as before.
+                self._check_no_flight()
+                accepted = self._accept(contract) or accepted
+                self._wait_for_window(window)
+                rotation = self._game.body_rotation(options.body)
+                continue
+            for _ in range(MAX_ROOM_TRIES):
+                # Held from now until the probe parks: the wait for the
+                # window, the climb and the burns near enough to fly at
+                # once.
+                wait = (window.ut - rotation.ut) if window is not None else LAUNCH_PREPARATION
+                duration = wait + CLIMB_TIME + options.alarm_threshold
+                if self._turn is None or self._turn.parked_before(rotation.ut + duration) is None:
+                    break
+                self._make_room(f"launching {options.craft}", duration)
+                rotation = self._game.body_rotation(options.body)
+                window = self._window(target, KSC_LAUNCH_PAD, rotation.ut + LAUNCH_PREPARATION)
+            if not self._far_window(window, rotation.ut):
+                break
+            # Making room for the others' maneuvers pushed it to a later
+            # window: wait for that one with an alarm too.
         alarm = self._alarm_in_the_way(rotation.ut, window)
         if alarm is not None:
             raise MissionError(
@@ -436,15 +462,7 @@ class SatelliteMission:
                 "--alarm-margin)")
         if self._stop:
             raise MissionError("stopped before the launch")
-
-        accepted = False
-        if contract.status is ContractStatus.OFFERED:
-            logger.info("Accepting the contract")
-            self._game.accept_contract(contract.contract_id)
-            status = self._game.contract_status(contract.contract_id)
-            if status is not ContractStatus.ACTIVE:
-                raise MissionError(f"the game did not accept the contract (it is {status.value})")
-            accepted = True
+        accepted = self._accept(contract) or accepted
 
         if window is not None:
             # Off the pad: the probe core drains the battery while it waits.
@@ -479,6 +497,79 @@ class SatelliteMission:
         orbit = self._game.orbit_elements()
         return MissionResult(contract, accepted, self._vessel, tuple(executed), tuple(scheduled),
                              orbit, self._stop)
+
+    def _accept(self, contract: SatelliteContract) -> bool:
+        """Accept the contract if it is still an offer.
+
+        Args:
+            contract: The contract to fly.
+
+        Returns:
+            True when this call accepted it.
+
+        Raises:
+            MissionError: When the game does not accept it.
+        """
+        if contract.status is not ContractStatus.OFFERED:
+            return False
+        status = self._game.contract_status(contract.contract_id)
+        if status is ContractStatus.ACTIVE:
+            return False  # accepted before a wait for the launch window
+        logger.info("Accepting the contract")
+        self._game.accept_contract(contract.contract_id)
+        status = self._game.contract_status(contract.contract_id)
+        if status is not ContractStatus.ACTIVE:
+            raise MissionError(f"the game did not accept the contract (it is {status.value})")
+        return True
+
+    def _far_window(self, window: LaunchWindow | None, now: float) -> bool:
+        """Whether a launch window is far enough to wait for it with an alarm.
+
+        Only with a shared flight turn (the others fly meanwhile) and when
+        the mission waits for its alarms at all.
+
+        Args:
+            window: The launch window, if any.
+            now: Universal time now.
+
+        Returns:
+            True when its alarm would go off more than ``alarm_threshold``
+            from now.
+        """
+        return (window is not None and self._turn is not None and self._options.wait
+                and window.ut - LAUNCH_ALARM_LEAD - now > self._options.alarm_threshold)
+
+    def _wait_for_window(self, window: LaunchWindow) -> None:
+        """Wait for a far launch window without holding the turn.
+
+        A game alarm goes off ``LAUNCH_ALARM_LEAD`` before the window (it
+        pauses the game and rings, like the burns' ones); meanwhile the
+        turn is free for the other scripts, and time is warped while
+        nobody plays. The accepted contract stays: a run stopped here
+        launches for it the next time.
+
+        Args:
+            window: The launch window.
+
+        Raises:
+            MissionError: When a stop is requested meanwhile.
+        """
+        assert self._turn is not None
+        label = f"Launch of {self._options.craft}"
+        prefix = f"{label}: "
+        alarm_ut = window.ut - LAUNCH_ALARM_LEAD
+        self._game.remove_alarms(prefix)
+        self._game.set_alarm(alarm_ut, f"{prefix}launch window",
+                             f"{'Northbound' if window.ascending else 'Southbound'} launch "
+                             f"window, heading {window.heading:.1f}°; the ksp-satellite script "
+                             "takes over")
+        logger.info("Launch window in %s: an alarm %s before it, and other scripts may fly "
+                    "meanwhile", format_duration(window.ut - self._game.ut()),
+                    format_duration(LAUNCH_ALARM_LEAD))
+        if not self._turn.wait_for(label, alarm_ut, prefix, cancelled=lambda: self._stop,
+                                   on_ground=True):
+            raise MissionError("stopped before the launch: the contract stays accepted, and the "
+                               "next run launches for it (its alarm stays for you)")
 
     # --------------------------------------------------------------- resume
 
@@ -1167,4 +1258,4 @@ def _why_no_contract(contracts: list[SatelliteContract], body: str) -> str:
     if all(c.target is None for c in around):
         return "the orbit of the satellite contracts could not be read from their text"
     return ("every satellite contract asks for an orbit so eccentric (above 0.05) that the game "
-            "checks where its periapsis lies, which the contract text does not say")
+            "checks where its periapsis lies, and its text does not say where")

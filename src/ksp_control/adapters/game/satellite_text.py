@@ -14,10 +14,10 @@ Spanish KSP 1.12; the Spanish localization even labels the inclination in
 
 Angles are rounded to a tenth of a degree, far finer than what the game
 tolerates (see ``domain.satellite``). Some contracts add a last line,
-"Argumento del Periapsis: 333.9 grados" ("Argument of Periapsis"), which
-is not read: the game only checks it on orbits more eccentric than the
-mission flies. Its label also contains "Periapsis", so it is skipped
-before the labels are matched.
+"Argumento del Periapsis: 333.9 grados" ("Argument of Periapsis"; seen on
+a polar orbit of eccentricity 0.68 as well as on near-circular ones): the
+game checks it on orbits more eccentric than 0.05. Its label also
+contains "Periapsis", so it is told apart first.
 
 A contract to move a vessel already in space names it in its title
 ("Posiciona Sonda Jennifer Pena en una órbita ajustada sobre Kerbin.",
@@ -50,8 +50,8 @@ def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
     """Read the orbit out of the notes of a satellite contract objective.
 
     Labels are recognised in Spanish and English by a key word: apoapsis,
-    periapsis, inclination ("inclin"), and the ascending node ("nodo" /
-    "node"). The argument of periapsis ("argum") is ignored.
+    periapsis, inclination ("inclin"), the ascending node ("nodo" /
+    "node") and, when present, the argument of periapsis ("argum").
 
     Args:
         notes: Notes of the orbit objective.
@@ -65,14 +65,15 @@ def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
         if match is None:
             continue
         label = match["label"].casefold()
-        if "argum" in label:
-            # "Argumento del Periapsis": not the periapsis altitude.
-            continue
         try:
             value = parse_number(match["value"].strip())
         except ValueError:
             continue
-        if "apoap" in label:
+        if "argum" in label:
+            # "Argumento del Periapsis": checked first, as its label also
+            # says "Periapsis".
+            values["argument"] = value
+        elif "apoap" in label:
             values["apoapsis"] = value
         elif "periap" in label:
             values["periapsis"] = value
@@ -80,10 +81,10 @@ def parse_orbit_text(notes: str | None) -> TargetOrbit | None:
             values["inclination"] = value
         elif "nodo" in label or "node" in label:
             values["node"] = value
-    if len(values) < 4:
+    if not {"apoapsis", "periapsis", "inclination", "node"} <= values.keys():
         return None
     return TargetOrbit(values["apoapsis"], values["periapsis"], values["inclination"],
-                       values["node"])
+                       values["node"], values.get("argument"))
 
 
 def moved_vessel(title: str, objectives: list[str], vessels: list[str]) -> str | None:

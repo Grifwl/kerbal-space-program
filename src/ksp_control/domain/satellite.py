@@ -2,16 +2,17 @@
 
 A satellite contract ("position a satellite in a specific orbit") gives an
 orbit by its apoapsis, periapsis, inclination and longitude of the
-ascending node (LAN). The game also keeps an argument of periapsis (where
-the periapsis lies inside the plane), which the contract text leaves out;
-it only checks it when the orbit's eccentricity is above 0.05. Read in
+ascending node (LAN), and some also by the argument of periapsis (where
+the periapsis lies inside the plane, "Argumento del Periapsis"). The game
+only checks that one when the orbit's eccentricity is above 0.05. Read in
 KSP 1.12's ``FinePrint.Utilities.VesselUtilities.VesselAtOrbit``: the
 vessel must be orbiting the body with its Pe and Ap within the deviation,
 its inclination within ``deviation% * 90°``, its LAN within
 ``deviation% * 360°`` (when the target is inclined at least 1°), and its
 argument of periapsis within ``deviation% * 360°`` only past that
-eccentricity. Contracts with a more eccentric orbit are therefore left
-aside; on the others the periapsis may go anywhere. The mission flies:
+eccentricity. On the orbits under it the periapsis may go anywhere; the
+more eccentric ones are flown only when their text gives the argument of
+periapsis. The mission flies:
 
 1. **Launch window**: the plane of the target orbit passes over the launch
    site twice per rotation of the body. Launching then, on the heading of
@@ -26,7 +27,10 @@ aside; on the others the periapsis may go anywhere. The mission flies:
 4. **Transfer**: a prograde burn raises the far side of the orbit to the
    target apoapsis; a second burn at that new apoapsis raises the near
    side to the target periapsis. The orbit then has the right size, shape
-   and plane.
+   and plane. The point of the first burn becomes the periapsis (the
+   second burn does not move the line of the apsides): when the game
+   checks where the periapsis lies, the first burn waits for the moment
+   the probe passes that direction, at most one lap of the parking orbit.
 
 Vectors live in the same inertial frame as ``constellation.Orbit``: ``z``
 towards the north pole, ``x`` towards the direction the LAN is measured
@@ -109,12 +113,16 @@ class TargetOrbit:
         inclination: In degrees.
         longitude_of_ascending_node: In degrees, measured eastwards from
             the game's reference direction.
+        argument_of_periapsis: In degrees, from the ascending node in the
+            direction of motion; ``None`` when the contract text does not
+            give it.
     """
 
     apoapsis: float
     periapsis: float
     inclination: float
     longitude_of_ascending_node: float
+    argument_of_periapsis: float | None = None
 
     def eccentricity(self, body_radius: float) -> float:
         """Eccentricity of the orbit.
@@ -129,16 +137,45 @@ class TargetOrbit:
         periapsis = body_radius + self.periapsis
         return (apoapsis - periapsis) / (apoapsis + periapsis)
 
-    def flyable(self, body_radius: float) -> bool:
-        """Whether the game ignores where the periapsis lies on this orbit.
+    def checks_periapsis(self, body_radius: float) -> bool:
+        """Whether the game checks where the periapsis lies on this orbit.
 
         Args:
             body_radius: Radius of the body, in metres.
 
         Returns:
-            True when the eccentricity is at most ``CHECKED_ECCENTRICITY``.
+            True when the eccentricity is above ``CHECKED_ECCENTRICITY``.
         """
-        return self.eccentricity(body_radius) <= CHECKED_ECCENTRICITY
+        return self.eccentricity(body_radius) > CHECKED_ECCENTRICITY
+
+    def flyable(self, body_radius: float) -> bool:
+        """Whether the mission can fly this orbit as the game checks it.
+
+        Args:
+            body_radius: Radius of the body, in metres.
+
+        Returns:
+            True when the game ignores where the periapsis lies, or when
+            the contract says where it must be.
+        """
+        return (not self.checks_periapsis(body_radius)
+                or self.argument_of_periapsis is not None)
+
+    def periapsis_direction(self) -> Vector | None:
+        """Unit vector from the body's centre towards the target periapsis.
+
+        Returns:
+            The direction, in the inertial frame of the module docstring,
+            or ``None`` without an argument of periapsis.
+        """
+        if self.argument_of_periapsis is None:
+            return None
+        node = math.radians(self.longitude_of_ascending_node)
+        towards_node = (math.cos(node), math.sin(node), 0.0)
+        # In the plane, 90° past the node along the direction of motion.
+        ahead = _cross(self.normal(), towards_node)
+        angle = math.radians(self.argument_of_periapsis)
+        return _add(_scale(towards_node, math.cos(angle)), _scale(ahead, math.sin(angle)))
 
     def normal(self) -> Vector:
         """Unit vector perpendicular to the orbit's plane (angular momentum).
@@ -155,8 +192,11 @@ class TargetOrbit:
         Returns:
             A line such as ``Pe 9,937,672 m, Ap 10,568,990 m, i 5.4°, LAN 107.1°``.
         """
-        return (f"Pe {self.periapsis:,.0f} m, Ap {self.apoapsis:,.0f} m, "
+        line = (f"Pe {self.periapsis:,.0f} m, Ap {self.apoapsis:,.0f} m, "
                 f"i {self.inclination:.1f}°, LAN {self.longitude_of_ascending_node:.1f}°")
+        if self.argument_of_periapsis is not None:
+            line += f", argPe {self.argument_of_periapsis:.1f}°"
+        return line
 
 
 @dataclass(frozen=True)
@@ -174,17 +214,21 @@ class OrbitDeviation:
         apoapsis: Fraction.
         inclination: Fraction.
         node: Fraction.
+        periapsis_direction: The argument of periapsis's gap over 360°,
+            or ``None`` when the game does not check it.
     """
 
     periapsis: float
     apoapsis: float
     inclination: float
     node: float
+    periapsis_direction: float | None = None
 
     @property
     def worst(self) -> float:
-        """The largest of the four fractions."""
-        return max(self.periapsis, self.apoapsis, self.inclination, self.node)
+        """The largest of the fractions the game checks."""
+        return max(self.periapsis, self.apoapsis, self.inclination, self.node,
+                   self.periapsis_direction or 0.0)
 
     def describe(self) -> str:
         """Render the deviations as percentages.
@@ -192,8 +236,11 @@ class OrbitDeviation:
         Returns:
             A line such as ``Pe 0.4%, Ap 1.2%, i 0.1%, LAN 0.3%``.
         """
-        return (f"Pe {self.periapsis:.1%}, Ap {self.apoapsis:.1%}, "
+        line = (f"Pe {self.periapsis:.1%}, Ap {self.apoapsis:.1%}, "
                 f"i {self.inclination:.1%}, LAN {self.node:.1%}")
+        if self.periapsis_direction is not None:
+            line += f", argPe {self.periapsis_direction:.1%}"
+        return line
 
 
 def orbit_deviation(orbit: Orbit, target: TargetOrbit, body_radius: float) -> OrbitDeviation:
@@ -211,14 +258,22 @@ def orbit_deviation(orbit: Orbit, target: TargetOrbit, body_radius: float) -> Or
         mean = (a + b) / 2.0
         return abs(a - b) / mean if mean else math.inf
 
-    node_gap = abs(math.degrees(orbit.longitude_of_ascending_node)
-                   - target.longitude_of_ascending_node) % 360.0
-    node_gap = min(node_gap, 360.0 - node_gap)
+    def gap(a: float, b: float) -> float:
+        degrees = abs(a - b) % 360.0
+        return min(degrees, 360.0 - degrees)
+
+    node_gap = gap(math.degrees(orbit.longitude_of_ascending_node),
+                   target.longitude_of_ascending_node)
+    periapsis_gap = None
+    if target.checks_periapsis(body_radius) and target.argument_of_periapsis is not None:
+        periapsis_gap = gap(math.degrees(orbit.argument_of_periapsis),
+                            target.argument_of_periapsis) / 360.0
     return OrbitDeviation(
         periapsis=relative(orbit.periapsis_radius - body_radius, target.periapsis),
         apoapsis=relative(orbit.apoapsis_radius - body_radius, target.apoapsis),
         inclination=abs(math.degrees(orbit.inclination) - target.inclination) / 90.0,
         node=node_gap / 360.0,
+        periapsis_direction=periapsis_gap,
     )
 
 
@@ -259,9 +314,9 @@ def choose_contract(contracts: list[SatelliteContract], body_radius: float,
     An accepted contract always comes first, whatever its kind: it is
     already running against its deadline, and the player asked never to
     pile up a second one while one is pending. Among several, the best paid
-    wins. Only contracts around ``body`` whose orbit could be read, and is
-    not so eccentric that the game checks where its periapsis lies,
-    qualify. Offers to move a vessel already in space are not chosen here
+    wins. Only contracts around ``body`` whose orbit could be read, and that
+    either is not so eccentric that the game checks where its periapsis
+    lies or says where that is, qualify. Offers to move a vessel already in space are not chosen here
     (see ``move_offers``).
 
     Args:
@@ -290,7 +345,9 @@ def move_offers(contracts: list[SatelliteContract], body_radius: float, movable:
 
     Only probes launched for satellite contracts may be moved: any other
     vessel (a relay, a satellite the player placed for their own needs) is
-    never offered to a contract.
+    never offered to a contract. Moves to an orbit whose periapsis the game
+    checks are left out: the apsis burns of a move keep the probe's line
+    of apsides wherever it happens to be.
 
     Args:
         contracts: Every satellite contract, offered or active.
@@ -303,7 +360,8 @@ def move_offers(contracts: list[SatelliteContract], body_radius: float, movable:
     """
     offers = [c for c in contracts
               if c.status is ContractStatus.OFFERED and c.moves in movable
-              and c.body == body and c.target is not None and c.target.flyable(body_radius)]
+              and c.body == body and c.target is not None
+              and not c.target.checks_periapsis(body_radius)]
     return sorted(offers, key=lambda c: c.reward, reverse=True)
 
 
@@ -512,9 +570,10 @@ def plan_transfer(orbit: Orbit, after: float, target: TargetOrbit, body_radius: 
     The first burn, prograde, raises the opposite side of the orbit to the
     target apoapsis; the second, at that new apoapsis, raises the near
     side to the target periapsis. The point of the first burn becomes the
-    periapsis: it goes at the first moment allowed, since the game does not
-    check where the periapsis lies on the orbits flown (see the module
-    docstring).
+    periapsis. When the game checks where the periapsis lies (see the
+    module docstring) the first burn goes where the probe passes the
+    target's periapsis direction, the first time after ``after``;
+    otherwise at ``after`` itself.
 
     The second burn is predicted from the first: execute the first one and
     plan the second again from the real orbit (``plan_periapsis_burn``) for
@@ -522,7 +581,7 @@ def plan_transfer(orbit: Orbit, after: float, target: TargetOrbit, body_radius: 
 
     Args:
         orbit: The orbit now, already in (or very near) the target plane.
-        after: Universal time of the first burn, in seconds.
+        after: Earliest universal time of the first burn, in seconds.
         target: The target orbit.
         body_radius: Radius of the body, in metres.
 
@@ -533,6 +592,10 @@ def plan_transfer(orbit: Orbit, after: float, target: TargetOrbit, body_radius: 
         SatelliteError: When the target apoapsis is below the orbit now.
     """
     ut = after
+    direction = target.periapsis_direction()
+    if direction is not None and target.checks_periapsis(body_radius):
+        # Waiting whole laps (for the Mun, say) keeps this direction.
+        ut = time_at_true_anomaly(orbit, true_anomaly_of_direction(orbit, direction), after)
     radius = orbit.radius_at(ut)
     apoapsis_radius = body_radius + target.apoapsis
     periapsis_radius = body_radius + target.periapsis

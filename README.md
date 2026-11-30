@@ -770,13 +770,18 @@ pending) the best paid offer, which it accepts.
 ```
 
 **The orbit.** The contract text gives the apoapsis, periapsis,
-inclination and longitude of the ascending node (LAN), but not the
-argument of periapsis, which says where the periapsis lies inside the
-plane. KSP 1.12 only checks it on orbits more eccentric than 0.05 (read
-in `FinePrint.Utilities.VesselUtilities.VesselAtOrbit`), so the script
-leaves those contracts aside and puts the periapsis wherever it comes
-cheapest on the others. Nothing is read from or written to the save
-files.
+inclination and longitude of the ascending node (LAN), and often the
+argument of periapsis ("Argumento del Periapsis"), which says where the
+periapsis lies inside the plane. KSP 1.12 only checks that one on orbits
+more eccentric than 0.05 (read in
+`FinePrint.Utilities.VesselUtilities.VesselAtOrbit`). On those, the
+apoapsis burn waits for the moment the probe passes the direction the
+periapsis must have (at most one lap of the parking orbit: the point of
+that burn becomes the periapsis, and the periapsis burn does not move
+it); a contract whose text does not give it is left aside. On the other
+orbits the periapsis goes wherever it comes cheapest. After each burn the
+log also shows the argument of periapsis's deviation when the game checks
+it. Nothing is read from or written to the save files.
 
 **The steps.**
 
@@ -791,9 +796,19 @@ files.
    before the lift-off. Time warp runs fast at first and slows down as
    the moment nears, and the last 10 seconds run in normal time. It then
    climbs on the heading of the plane, corrected
-   for the speed Kerbin's rotation already gives it. This saves almost the
-   whole plane change (216 m/s for a 5.4 degree orbit from an equatorial
-   one). `--no-launch-window` launches east at once.
+   for the speed Kerbin's rotation already gives it (a polar orbit:
+   355.6° northwards or 184.4° southwards, the first window that comes).
+   This saves almost the whole plane change (216 m/s for a 5.4 degree
+   orbit from an equatorial one). `--no-launch-window` launches east at
+   once.
+
+   A window further than `--alarm-threshold` (plus 15 minutes) is waited
+   for like a far burn: the contract is accepted, a game alarm is set 15
+   minutes before the window, and the flight turn is given up meanwhile,
+   so the other scripts may fly (time is warped while nobody plays). When
+   the alarm goes off the script takes the turn back, works the window
+   out again and launches. Stopped while waiting, the contract stays
+   accepted and the next run launches for it.
 2. **Parking orbit**: gravity turn driven by the apoapsis, air limits and
    staging as in the orbital tourist flights, circular orbit at `--orbit`
    (80 km). The turn defaults to `--turn-shape 0.6`, flatter than the
