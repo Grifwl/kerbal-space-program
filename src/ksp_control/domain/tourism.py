@@ -1171,11 +1171,10 @@ class FlightProfile:
             longer costs delta-v.
         brake_periapsis: For a braked reentry, the periapsis the first
             burn lowers the orbit to, just above the atmosphere, in metres;
-            the second burn, at that periapsis, spends the delta-v left
-            beyond ``brake_reserve`` against the motion, so the capsule
-            enters the air slower and heats less. ``None``: a single
-            deorbit burn to ``deorbit_periapsis``.
-        brake_reserve: Delta-v kept after the braking burn, in m/s.
+            the second burn, at that periapsis, lowers it to
+            ``deorbit_periapsis``, so the capsule enters the air from a low
+            orbit, slower. ``None``: a single deorbit burn to
+            ``deorbit_periapsis``.
         deorbit_periapsis: Periapsis the deorbit burn aims for, in metres:
             deep enough in the atmosphere to come down in one pass.
         delta_v_reserve: Delta-v that must be left after circularizing
@@ -1205,6 +1204,5 @@ class FlightProfile:
     turn_after_first_stage: bool = False
     deorbit_periapsis: float = 35_000.0
     brake_periapsis: float | None = None
-    brake_reserve: float = 30.0
     delta_v_reserve: float = 100.0
     orbit_delta_v: float = 3_600.0

@@ -1445,31 +1445,35 @@ class _SpeedLog(SimulatedOrbit):
             self.entry_speed = max(self.entry_speed, math.hypot(self.vx, self.vy))
 
 
-def test_braked_reentry_spends_the_spare_fuel_to_enter_slower():
-    """Two burns down: periapsis just above the air, then braking there."""
+def test_braked_reentry_enters_from_a_low_orbit_at_the_usual_angle():
+    """Two burns down: periapsis just above the air, then to 35 km there."""
     plain = _SpeedLog(core_burn=400.0)
-    _director(plain).fly(Mission.ORBITAL, lambda: True)
+    _director(plain, orbit_apoapsis=130_000.0).fly(Mission.ORBITAL, lambda: True)
     braked = _SpeedLog(core_burn=400.0)
-    report = _director(braked, brake_periapsis=71_000.0, brake_reserve=30.0).fly(
+    report = _director(braked, orbit_apoapsis=130_000.0, brake_periapsis=71_000.0).fly(
         Mission.ORBITAL, lambda: True)
     assert report.situation == "splashed" and report.reached_orbit
-    # Circularization, lowering the periapsis (small) and the braking burn
-    # (large, everything spare but the reserve).
+    # Circularization, lowering the periapsis, and the braking burn: only
+    # what brings the periapsis down to 35 km, far from the spare fuel.
     assert len(braked.burns) == 3
     circularize, lower, braking = braked.burns
-    assert circularize > 0 and -60 < lower < 0 and braking < -200
-    assert braked.entry_speed < plain.entry_speed - 200
+    assert circularize > 0 and lower < 0 and -120 < braking < 0
+    assert report.delta_v_orbit > 3 * abs(braking)
+    # Entering from a 71 x 35 km orbit is slower than from 130 x 35 km.
+    assert braked.entry_speed < plain.entry_speed
 
 
 def test_without_the_fuel_for_braking_the_single_deorbit_burn_is_flown(caplog):
     caplog.set_level("INFO")
-    # About 140 m/s left in orbit: not enough with a 200 m/s reserve.
-    sim = _SpeedLog(core_burn=160.0)
-    report = _director(sim, brake_periapsis=71_000.0, brake_reserve=200.0,
-                       orbit_delta_v=3_300.0).fly(Mission.ORBITAL, lambda: True)
+    # About 130 m/s left at 130 km, no other reserve: the two burns and
+    # their reserve (some 156 m/s) do not fit, the single burn does.
+    sim = _SpeedLog(core_burn=175.0)
+    report = _director(sim, orbit_apoapsis=130_000.0, brake_periapsis=71_000.0,
+                       delta_v_reserve=0.0, orbit_delta_v=3_300.0).fly(
+        Mission.ORBITAL, lambda: True)
     assert report.situation == "splashed" and report.reached_orbit
     # Circularization and one deorbit burn, as without braking.
-    assert len(sim.burns) == 2 and -60 < sim.burns[1] < 0
+    assert len(sim.burns) == 2 and -120 < sim.burns[1] < 0
     assert "a single deorbit burn instead" in caplog.text
 
 

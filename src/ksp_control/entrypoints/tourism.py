@@ -151,12 +151,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "with less it flies a suborbital hop (default: 3,600).")
     parser.add_argument("--brake-periapsis", type=float, default=71_000.0,
                         help="Come down from orbit in two burns: lower the periapsis to this "
-                             "altitude, just above the atmosphere, then brake there with the "
-                             "delta-v left, so the capsule enters the air slower and heats less "
-                             "(default: 71,000; 0: a single deorbit burn to "
+                             "altitude, just above the atmosphere, then, there, lower it to "
+                             "--deorbit-periapsis, so the capsule enters the air from a low "
+                             "orbit, slower (default: 71,000; 0: a single deorbit burn to "
                              "--deorbit-periapsis).")
-    parser.add_argument("--brake-reserve", type=float, default=30.0,
-                        help="Delta-v kept after the braking burn, in m/s (default: 30).")
     parser.add_argument("--deorbit-periapsis", type=float, default=35_000.0,
                         help="Periapsis of the deorbit burn, in metres (default: 35,000).")
     parser.add_argument("--pitch", type=float, default=80.0,
@@ -199,8 +197,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--deorbit-periapsis must be inside the atmosphere (0 to 70,000 m)")
     if args.brake_periapsis and args.brake_periapsis <= 70_000:
         parser.error("--brake-periapsis must be above the atmosphere (70,000 m), or 0")
-    if args.brake_reserve < 0:
-        parser.error("--brake-reserve cannot be negative")
     if not 0 < args.turn_shape <= 2:
         parser.error("--turn-shape must be between 0 and 2")
     if args.suborbital_only and args.orbit_test:
@@ -288,7 +284,6 @@ def main(argv: list[str] | None = None) -> int:
         turn_after_first_stage=args.turn_after_first_stage,
         deorbit_periapsis=args.deorbit_periapsis,
         brake_periapsis=args.brake_periapsis or None,
-        brake_reserve=args.brake_reserve,
     )
     director = TourismFlightDirector(game, profile, rescue_port=game,
                                      on_countdown=CountdownLine())

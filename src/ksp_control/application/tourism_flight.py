@@ -50,10 +50,12 @@ three steps between the ascent and the space phase:
   the space phase, so it can still burn until then. With a braked reentry
   (``brake_periapsis``) it takes two burns instead, when the fuel left
   pays for them: the first lowers the periapsis to just above the
-  atmosphere, the second, at that periapsis, spends the delta-v left
-  (beyond a small reserve) against the motion, so the capsule enters the
-  air much slower and heats less. Short of fuel, the single deorbit burn
-  is flown.
+  atmosphere, the second, at that periapsis, lowers it to the usual
+  deorbit periapsis. The capsule then enters the air from an orbit whose
+  apoapsis is just above it, slower than from the parking orbit and at
+  the usual angle. (Spending all the spare fuel on that second burn was
+  tried: the capsule fell in far too steeply and crashed.) Short of fuel,
+  the single deorbit burn is flown.
 
 A flight that also rescues a stranded kerbal (``RescuePlan``, flown
 without a pilot by the craft's probe core) first waits on the pad for the
@@ -120,9 +122,8 @@ GRAZING_MARGIN = 10_000.0
 # A braked reentry is only flown from an orbit whose periapsis is clearly
 # above the braking periapsis, in metres.
 BRAKE_PERIAPSIS_MARGIN = 2_000.0
-# ... and when the fuel left allows at least this much real braking, in m/s,
-# beyond the burns that a single deorbit would cost anyway.
-BRAKING_WORTH = 50.0
+# ... and when the fuel left covers both burns and this reserve, in m/s.
+BRAKING_RESERVE = 30.0
 # Delta-v kept on top of the deorbit burn worked out in the parking orbit:
 # after a rescue the craft is up where the pod was, and coming down from
 # there costs a little more, in m/s.
@@ -641,12 +642,12 @@ class TourismFlightDirector:
         return True, left.delta_v
 
     def _braking_affordable(self, t: FlightTelemetry, propulsion: Propulsion) -> bool:
-        """Whether the fuel left pays for a braked reentry worth flying.
+        """Whether the fuel left pays for a braked reentry.
 
         It must cover lowering the periapsis to ``brake_periapsis``, the
-        smallest braking there that still brings the periapsis down to
-        ``deorbit_periapsis``, the reserve, and ``BRAKING_WORTH`` of real
-        braking on top. Otherwise the single deorbit burn of old is flown.
+        braking there that brings the periapsis down to
+        ``deorbit_periapsis``, and ``BRAKING_RESERVE``. Otherwise the
+        single deorbit burn of old is flown.
 
         Args:
             t: Telemetry in orbit.
@@ -662,7 +663,7 @@ class TourismFlightDirector:
         lower = abs(apsis_burn_dv(t.mu, apoapsis, t.semi_major_axis, periapsis))
         minimum = abs(apsis_burn_dv(t.mu, periapsis, (apoapsis + periapsis) / 2.0,
                                     t.body_radius + profile.deorbit_periapsis))
-        needed = lower + minimum + profile.brake_reserve + BRAKING_WORTH
+        needed = lower + minimum + BRAKING_RESERVE
         if propulsion.delta_v >= needed:
             return True
         logger.info("%.0f m/s left, a braked reentry needs about %.0f: a single deorbit burn "
@@ -670,15 +671,13 @@ class TourismFlightDirector:
         return False
 
     def _braked_deorbit(self, t: FlightTelemetry, propulsion: Propulsion) -> None:
-        """Come down in two burns, spending the spare fuel to enter slower.
+        """Come down in two burns, to enter the air slower at the usual angle.
 
         The first burn, at the apoapsis, lowers the periapsis to
         ``brake_periapsis``, just above the atmosphere, where the air does
         not slow the vessel yet. The second, centred on that periapsis,
-        burns against the motion everything left beyond ``brake_reserve``
-        (and at least what brings the periapsis down to
-        ``deorbit_periapsis``): the capsule then falls into the air at a
-        fraction of the orbital speed.
+        lowers it to ``deorbit_periapsis``: the capsule enters the air from
+        an orbit of ``brake_periapsis`` by ``deorbit_periapsis``.
 
         Args:
             t: Telemetry in orbit.
@@ -698,15 +697,18 @@ class TourismFlightDirector:
 
         t = self._read_own()
         left = self._game.read_propulsion()
-        minimum = abs(apsis_burn_dv(t.mu, t.body_radius + t.periapsis, t.semi_major_axis,
-                                    t.body_radius + profile.deorbit_periapsis))
-        braking = max(minimum, left.delta_v - profile.brake_reserve)
+        # At the periapsis now just above the air, the burn sets the far
+        # side: that point becomes the apoapsis, the periapsis goes down.
+        braking = apsis_burn_dv(t.mu, t.body_radius + t.periapsis, t.semi_major_axis,
+                                t.body_radius + profile.deorbit_periapsis)
         burn_at = t.ut + t.time_to_periapsis
         if t.time_to_periapsis < 2 * TURN_MARGIN:
             burn_at += t.period
-        logger.info("Periapsis at %.0f m: braking there with %.0f m/s of the %.0f m/s left",
-                    t.periapsis, braking, left.delta_v)
-        self._burn("Braking", burn_at, -braking, left)
+        logger.info("Periapsis at %.0f m: braking there to bring it down to %.0f m (%.0f m/s)",
+                    t.periapsis, profile.deorbit_periapsis, abs(braking))
+        target_low = profile.deorbit_periapsis
+        self._burn("Braking", burn_at, braking, left,
+                   stop=lambda r: r.periapsis <= target_low)
 
     def _lower_grazing_periapsis(self, t: FlightTelemetry) -> None:
         """Bring a periapsis that only grazes the atmosphere down to deorbit.

@@ -345,19 +345,17 @@ Each flight:
      orbit destinations as reached (after 2 minutes without it, the
      campaign stops and leaves the vessel in orbit for you).
    - *Deorbit*, a **braked reentry** in two burns when the fuel left pays
-     for them (both burns, the reserve and 50 m/s of real braking; else
-     the single burn below): at the apoapsis the
-     periapsis is lowered to `--brake-periapsis` (default 71 km, just
-     above the atmosphere); at that periapsis the vessel brakes against
-     its motion with all the delta-v left but `--brake-reserve` (30 m/s),
-     and at least enough to bring the periapsis down to
-     `--deorbit-periapsis` (35 km). The spare fuel thus goes into
-     entering the air slower, which heats the capsule less.
-     `--brake-periapsis 0` flies the old single burn: a retrograde node
-     at the apoapsis to `--deorbit-periapsis`. The stages above the
-     parachutes are only jettisoned after the braking (with a long
-     braking burn, already in the thin upper air), and the landing is as
-     in a suborbital flight. The capsule may come down far from the space
+     for them (both burns and a 30 m/s reserve; else the single burn
+     below): at the apoapsis the periapsis is lowered to
+     `--brake-periapsis` (default 71 km, just above the atmosphere); at
+     that periapsis a second burn lowers it to `--deorbit-periapsis`
+     (35 km). The capsule thus enters the air from a 71 x 35 km orbit,
+     slower than from the parking orbit and at the usual angle. (Braking
+     there with all the spare fuel was tried: the capsule fell in far too
+     steeply and crashed.) `--brake-periapsis 0` flies the old single
+     burn: a retrograde node at the apoapsis to `--deorbit-periapsis`. The
+     stages above the parachutes are only jettisoned after the braking,
+     and the landing is as in a suborbital flight. The capsule may come down far from the space
      center, which lowers the vessel's recovery value, not the tourists'
      rewards.
 
