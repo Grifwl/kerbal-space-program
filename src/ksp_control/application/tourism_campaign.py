@@ -139,6 +139,11 @@ DEFAULT_SEATS = 4
 ORBITAL_FLIGHT_TIME = 4_500.0
 # Game seconds between planning a rescue and the earliest launch.
 LAUNCH_PREPARATION = 120.0
+# Game seconds a flight may wait for a rescue's launch window. Further
+# away, the rescue waits for a later round and the tourists fly at once:
+# the player's rule (2026-11-30) is no time warp over an hour, which is
+# time for another flight, and the window comes back twice a day.
+MAX_LAUNCH_WAIT = 3_600.0
 # Real seconds to wait for the pod of a newly accepted rescue to appear.
 POD_WAIT = 10.0
 # Label of the "pilot" of a flight commanded by its probe core.
@@ -568,7 +573,9 @@ class TourismCampaign:
         launch window, the parking orbit and the longest the flight may
         take; the second adds the way from one pod to the other. Rescues
         that a game alarm would interrupt are postponed to a later round,
-        the last one first, keeping their contracts accepted.
+        the last one first, keeping their contracts accepted; so are all of
+        them when the first one's launch window is more than
+        ``MAX_LAUNCH_WAIT`` away (a later round comes nearer one).
 
         Args:
             count: Most rescues wanted (``max_rescues`` when the tourists
@@ -610,6 +617,14 @@ class TourismCampaign:
                         (target.periapsis_radius - rotation.radius) / 1000.0,
                         (target.apoapsis_radius - rotation.radius) / 1000.0,
                         format_duration(plans[-1].duration))
+        first = plans[0]
+        if first.window is not None and first.window.ut - rotation.ut > MAX_LAUNCH_WAIT:
+            logger.info("Rescue%s of %s postponed: the launch window is %s away, over %s; it "
+                        "stays accepted for a later round, and this flight goes at once",
+                        "s" if len(plans) > 1 else "", " and ".join(p.kerbal for p in plans),
+                        format_duration(first.window.ut - rotation.ut),
+                        format_duration(MAX_LAUNCH_WAIT))
+            return ()
         if options.alarm_margin is not None:
             alarms = self._alarms()
             # With the turn, a second rescue waits for its intercept parked,

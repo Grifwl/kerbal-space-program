@@ -530,7 +530,11 @@ the craft. The flight:
    drain the battery, and solar panels give nothing at night (a craft
    left on the pad through the night could not lift off). The craft goes
    to the pad 5 minutes before the window, and checks it still has
-   control before the lift-off;
+   control before the lift-off. A window more than an hour away is not
+   waited for: no time warp over an hour, which is time for another
+   flight. The rescue (both, with two) stays accepted for a later round
+   whose window comes within the hour (it comes back twice a day), and
+   this round's tourists fly at once, with a pilot;
 2. corrects the plane at the node, burns the intercept at the right
    moment of the parking orbit and matches velocities at the closest
    approach;

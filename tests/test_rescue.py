@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ksp_control.application import tourism_campaign
+
 from ksp_control.application.ports import (
     DiscardOutcome,
     EvaState,
@@ -930,6 +932,20 @@ def test_an_alarm_within_the_rescue_flight_postpones_the_rescue():
     (craft, crew), = game.launches
     assert crew[0] in ("Jebediah Kerman", "Valentina Kerman")  # with a pilot
     assert game.rescues["r1"].status is ContractStatus.ACTIVE   # kept for next time
+
+
+def test_a_launch_window_over_an_hour_away_postpones_the_rescue(monkeypatch, caplog):
+    # No warp over an hour (the player's rule): every window counts as far.
+    caplog.set_level("INFO")
+    monkeypatch.setattr(tourism_campaign, "MAX_LAUNCH_WAIT", 1.0)
+    game = RescueGame(_orbit_tourists(), [rescue("r1")])
+    campaign, fly = _rescue_campaign(game)
+    campaign.run()
+    assert fly.rescues == [()]
+    (craft, crew), = game.launches
+    assert crew[0] in ("Jebediah Kerman", "Valentina Kerman")  # tourists with a pilot
+    assert game.rescues["r1"].status is ContractStatus.ACTIVE   # kept for a later round
+    assert "launch window is" in caplog.text
 
 
 def test_a_rescue_flies_even_without_tourists():
