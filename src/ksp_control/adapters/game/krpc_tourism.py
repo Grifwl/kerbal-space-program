@@ -107,6 +107,10 @@ SETTLE_AFTER_SWITCH = 3.0
 # Real seconds after asking the solar panels to fold back before looking
 # which ones are still fully out (they cannot be retracted).
 PANEL_FOLD_CHECK = 1.0
+# States of a solar panel fully out. kRPC 0.8 says "deployed"
+# (``DeployableState``, seen in game 2026-11-30: the check for
+# "extended" alone, the older name, folded nothing back); both count.
+PANEL_OUT_STATES = frozenset({"deployed", "extended"})
 
 # Size of the countdown panel, and how far its centre sits below the top
 # edge of the screen, in pixels.
@@ -712,8 +716,10 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
         """Fold back the deployed solar panels of the active vessel.
 
         kRPC 0.8 does not tell whether a panel can fold back: every
-        deployed one is asked to, and the ones still fully extended a
-        moment later are the ones that cannot (KSP ignores the request).
+        deployable one fully out (``PANEL_OUT_STATES``) is asked to, and
+        those still fully out a moment later are the ones that cannot
+        (KSP ignores the request). Fixed panels (not deployable) are left
+        alone: they have nothing to fold.
 
         Returns:
             How many panels are folding back, and how many stay out.
@@ -722,7 +728,7 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
             asked = []
             for panel in conn.space_center.active_vessel.parts.solar_panels:
                 try:
-                    if panel.deployable and _enum_name(panel.state) == "extended":
+                    if panel.deployable and _enum_name(panel.state) in PANEL_OUT_STATES:
                         panel.deployed = False
                         asked.append(panel)
                 except RECOVERABLE_ERRORS as error:
@@ -741,7 +747,7 @@ class KrpcTourismGame(TourismGamePort, RescuePort, SciencePort, TurnGamePort):
             stuck = 0
             for panel in asked:
                 try:
-                    stuck += _enum_name(panel.state) == "extended"
+                    stuck += _enum_name(panel.state) in PANEL_OUT_STATES
                 except RECOVERABLE_ERRORS as error:
                     if is_connection_problem(error):
                         raise
