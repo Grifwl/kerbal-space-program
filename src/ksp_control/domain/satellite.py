@@ -72,6 +72,9 @@ TRIM_PERIAPSIS = "Adjust periapsis"
 # ``OrbitDeviation``) get a trim burn: the contract tolerates several times
 # more, but a trim this size costs next to nothing.
 TRIM_TOLERANCE = 0.01
+# A trim pair whose first burn is below this (in m/s) and whose second is
+# not starts with the big one instead (see ``plan_trim``).
+LEADING_TRIM = 5.0
 # A probe of ours within this angle of the target plane is taken for the
 # contract's probe, in degrees.
 PROBE_PLANE_DEGREES = 2.0
@@ -668,11 +671,32 @@ def plan_trim(orbit: Orbit, after: float, target: TargetOrbit, body_radius: floa
     Returns:
         The burn, or ``None`` when the apsides are already right.
     """
-    burns = plan_apsis_burns(
-        orbit.mu, orbit.periapsis_radius, orbit.apoapsis_radius,
-        body_radius + target.periapsis, body_radius + target.apoapsis,
-        min_radius=body_radius + min_altitude,
-        tolerance=tolerance * min(target.periapsis, target.apoapsis))
+    periapsis_radius = body_radius + target.periapsis
+    apoapsis_radius = body_radius + target.apoapsis
+    keep = tolerance * min(target.periapsis, target.apoapsis)
+
+    def plan(periapsis: float, apoapsis: float) -> list:
+        return plan_apsis_burns(orbit.mu, orbit.periapsis_radius, orbit.apoapsis_radius,
+                                periapsis, apoapsis, min_radius=body_radius + min_altitude,
+                                tolerance=keep)
+
+    burns = plan(periapsis_radius, apoapsis_radius)
+    if (len(burns) == 2 and abs(burns[0].delta_v) < LEADING_TRIM
+            and abs(burns[1].delta_v) >= LEADING_TRIM):
+        # The cheapest pair starts with a nudge to an apsis that is nearly
+        # right, but on a high orbit getting to it takes a whole lap (13 h
+        # for Sonda Jennifer Pena, which ran flat in the meantime). The big
+        # burn goes first, keeping that apsis as it is; the nudge is then
+        # planned again from the new, much shorter orbit, for a metre per
+        # second more at most.
+        if burns[0].at_periapsis:
+            apoapsis_radius = orbit.apoapsis_radius
+        else:
+            periapsis_radius = orbit.periapsis_radius
+        try:
+            burns = plan(periapsis_radius, apoapsis_radius) or burns
+        except ValueError:
+            pass  # no safe way round: keep the cheapest pair
     if not burns:
         return None
     first = burns[0]

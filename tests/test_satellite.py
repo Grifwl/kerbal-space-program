@@ -30,6 +30,7 @@ from ksp_control.domain.satellite import (
     STEP_TRANSFER,
     STEP_TRIM,
     TRIM_APOAPSIS,
+    TRIM_PERIAPSIS,
     BodyRotation,
     PlannedBurn,
     SatelliteContract,
@@ -1021,6 +1022,30 @@ def test_a_trim_brings_a_high_apoapsis_down_for_a_few_m_s():
     after = orbit_after(almost, trim)
     assert mission_step(after, TARGET, RADIUS) == STEP_DONE
     assert plan_trim(after, trim.ut, TARGET, RADIUS, 75_000.0) is None
+
+
+MOVE_TARGET = TargetOrbit(apoapsis=147_161.0, periapsis=83_286.0, inclination=15.5,
+                          longitude_of_ascending_node=107.1)
+
+
+def test_a_big_apsis_burn_is_not_put_off_for_a_tiny_one():
+    # Sonda Jennifer Pena, 2026-11-30: the periapsis was 2.5% low and the
+    # apoapsis 10 Mm too high. The cheapest pair started with 0.3 m/s at
+    # the apoapsis, 13 h away, and the probe never got to the big burn.
+    probe = transfer_orbit(10_622_410.0, 81_200.0, 15.5, 107.1)
+    trim = plan_trim(probe, 0.0, MOVE_TARGET, RADIUS, 75_000.0)
+    assert trim.label == TRIM_APOAPSIS and trim.prograde < -700.0
+    after = orbit_after(probe, trim)
+    assert after.apoapsis_radius - RADIUS == pytest.approx(MOVE_TARGET.apoapsis, rel=1e-3)
+
+
+def test_the_small_trim_comes_after_the_big_burn():
+    probe = transfer_orbit(10_622_410.0, 81_200.0, 15.5, 107.1)
+    big = plan_trim(probe, 0.0, MOVE_TARGET, RADIUS, 75_000.0)
+    after = orbit_after(probe, big)
+    small = plan_trim(after, big.ut + 60.0, MOVE_TARGET, RADIUS, 75_000.0)
+    assert small.label == TRIM_PERIAPSIS and 0.0 < small.prograde < 2.0
+    assert small.ut - big.ut < 3600.0  # half a lap of the low orbit, not 13 h
 
 
 def test_the_contracts_probe_is_found_by_its_plane():
