@@ -805,8 +805,8 @@ it. Nothing is read from or written to the save files.
    A window further than `--alarm-threshold` (plus 15 minutes) is waited
    for like a far burn: the contract is accepted, a game alarm is set 15
    minutes before the window, and the flight turn is given up meanwhile,
-   so the other scripts may fly (time is warped while nobody plays). When
-   the alarm goes off the script takes the turn back, works the window
+   so the other scripts may fly (time is not warped: see the flight turn
+   below). When the alarm goes off the script takes the turn back, works the window
    out again and launches. Stopped while waiting, the contract stays
    accepted and the next run launches for it.
 2. **Parking orbit**: gravity turn driven by the apoapsis, air limits and
@@ -941,9 +941,9 @@ same time: they take turns at the game through a small shared file,
   far maneuver (a satellite's apsis burn, a constellation's periapsis
   passage, a rescue craft's intercept of a second pod), it sets its game
   alarm, records its vessel as **parked** and gives the turn up: the other
-  scripts may launch, switch vessels and burn meanwhile. While nobody
-  holds the turn and its vessel is the active one, it warps time towards
-  the alarm.
+  scripts may launch, switch vessels and burn meanwhile. **It never warps
+  time towards its alarm**: the time until then is yours and the other
+  scripts' flights'. Warp by hand if you wish; the alarm stops the warp.
 - **The alarm takes the game back.** Script alarms pause the game, ring
   and show their message, in case you are not watching. The script is,
   so when its alarm goes off it unpauses the game, removes the alarm and
@@ -967,8 +967,7 @@ same time: they take turns at the game through a small shared file,
   launch (the wait for the window, the climb and the near burns) or a
   constellation run (its maneuvers and the warps between them). It gives
   the turn up and waits until that script has flown its maneuver and
-  parked again (or finished), warping time towards the alarm while nobody
-  plays (space center, tracking station, or a vessel left by a script).
+  parked again (or finished), without warping either.
   A rescue in that case waits for a later round and the tourists fly
   alone, with a pilot.
 - **Alarms of waiting scripts are theirs.** The alarm checks before a

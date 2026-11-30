@@ -10,17 +10,13 @@ script, against the game and the shared turn:
   alarm of any other script's parked vessel: the parked scripts' maneuvers
   come first. Otherwise the turn is given up and the script waits until
   that script has flown its maneuver (it takes the turn at its alarm, then
-  parks again for a later one, or finishes); meanwhile, while nobody plays
-  (the space center, the tracking station, or a vessel left by a script),
-  it warps time towards that alarm;
+  parks again for a later one, or finishes);
 * ``check_no_flight``: before launching or switching vessels, make sure the
   player is not in the middle of a flight with another vessel;
 * ``wait_for``: wait for a game alarm hours away without blocking the
   others. The vessel is recorded as parked and the turn is given up, so
-  another script may launch, switch vessels and burn meanwhile. While
-  nobody holds the turn and the vessel is still the active one, this
-  script warps time towards its alarm (the game's own alarms stop the
-  warp, whoever set them). When the alarm time comes:
+  another script may launch, switch vessels and burn meanwhile.
+  When the alarm time comes:
 
   - the alarm paused the game, in case the player was not watching. This
     script is watching, so it unpauses the game, removes its alarm and
@@ -40,9 +36,14 @@ script, against the game and the shared turn:
   for the turn may have taken it past the moment it planned for.
 
   With ``on_ground`` there is no vessel yet (a launch window hours away):
-  the entry parked is only a label, time is warped while nobody plays (the
-  space center, the tracking station or a vessel left by a script), and
-  the script gets the turn back without switching anywhere.
+  the entry parked is only a label, and the script gets the turn back
+  without switching anywhere.
+
+**No time warp while waiting.** A script that set an alarm leaves the
+time until it to the player and to the other scripts' flights (the
+player's rule, 2026-11-30, after a script warped hours away on its own):
+it never warps towards its alarm, nor towards another script's alarm it
+waits for. The player may warp by hand; the alarm stops the warp.
 * ``release``: give the turn up, optionally leaving the script's vessel
   active in orbit for others to switch away from.
 """
@@ -65,7 +66,6 @@ from ksp_control.application.ports import (
 from ksp_control.domain.constellation import format_duration
 from ksp_control.domain.flight_turn import TurnEntry, in_flight, may_command
 from ksp_control.domain.model import GameScene
-from ksp_control.domain.satellite import countdown_warp_factor
 from ksp_control.domain.tourism import GameAlarm
 
 logger = logging.getLogger(__name__)
@@ -80,9 +80,9 @@ class FlightTurn:
     """One script's side of the shared flight turn.
 
     Responsibilities: take and give up the turn, park the script's vessel
-    while it waits for an alarm, warp towards it when nobody else needs
-    the game, and take command back when the alarm comes (unpausing the
-    game the alarm paused), as the module explains.
+    while it waits for an alarm (never warping: the time is the player's
+    and the other scripts'), and take command back when the alarm comes
+    (unpausing the game the alarm paused), as the module explains.
 
     Usage notes: ``sleep`` and ``clock`` are injectable so tests run
     instantly. The turn is held from ``take`` (or a ``wait_for`` that
@@ -192,10 +192,8 @@ class FlightTurn:
                   cancelled: Callable[[], bool] | None) -> bool:
         """Wait, without the turn, until no parked alarm is in the way.
 
-        While nobody holds the turn and nobody plays (the space center or
-        the tracking station, or a vessel left by a script, is on screen),
-        time is warped towards the first alarm in the way; the alarm
-        itself stops the warp.
+        Time is not warped (see the module docstring): the player, or a
+        shorter job of another script, may use it.
 
         Args:
             due: The parked entry in the way.
@@ -205,31 +203,14 @@ class FlightTurn:
         Returns:
             True once nothing is in the way; False when cancelled.
         """
-        warping = False
+        del due  # the first one in the way now is read again on every poll
         while True:
             if cancelled is not None and cancelled():
                 return False
             try:
                 now = self._game.ut()
-                scene = self._game.scene()
-                active = self._game.active_vessel() if scene is GameScene.FLIGHT else None
-                paused = self._game.paused()
-                state = self._port.state()
-                in_way = state.parked_before(now + duration, self._port.token)
-                if in_way is None:
-                    if warping:
-                        self._game.set_rails_warp(0)
+                if self._port.state().parked_before(now + duration, self._port.token) is None:
                     return True
-                idle = (scene in (GameScene.SPACE_CENTER, GameScene.TRACKING_STATION)
-                        or (active is not None and active in state.left))
-                if state.holder is None and not paused and idle and in_way.until_ut is not None:
-                    rate = countdown_warp_factor(in_way.until_ut - now,
-                                                 self._game.max_rails_warp(),
-                                                 reaction=2.0 * self._poll)
-                    self._game.set_rails_warp(rate)
-                    warping = rate > 0
-                else:
-                    warping = False
             except GameUnavailableError:
                 pass
             self._sleep(self._poll)
@@ -297,7 +278,7 @@ class FlightTurn:
 
     def wait_for(self, vessel: str, alarm_ut: float, alarm_prefix: str, *,
                  is_own: Callable[[str], bool] | None = None,
-                 cancelled: Callable[[], bool] | None = None, warp: bool = True,
+                 cancelled: Callable[[], bool] | None = None,
                  on_ground: bool = False) -> bool:
         """Wait for an alarm without holding the turn, then take command back.
 
@@ -314,9 +295,6 @@ class FlightTurn:
                 vessel itself always does).
             cancelled: Gives the wait up when it returns True: the vessel
                 is no longer parked, the alarms stay for the player.
-            warp: Warp time towards the alarm while the vessel is active
-                (on the ground: while nobody plays) and nobody holds the
-                turn.
             on_ground: Nothing in flight yet: no vessel to switch to.
 
         Returns:
@@ -336,9 +314,8 @@ class FlightTurn:
             left = format_duration(max(0.0, alarm_ut - self._game.ut()))
         except GameUnavailableError:
             left = "a while"
-        logger.info("%s waits for its alarm in %s of game time; other scripts may fly meanwhile",
-                    vessel, left)
-        warping = False
+        logger.info("%s waits for its alarm in %s of game time, without time warp: you and "
+                    "the other scripts may fly meanwhile", vessel, left)
         unpaused = False
         offline = False
         noted: str | None = None
@@ -360,21 +337,7 @@ class FlightTurn:
                 offline = False
                 self._port.forget_left(active)
                 state = self._port.state()
-                holder = state.holder
                 if now < alarm_ut:
-                    # On the ground the warp goes on while nobody plays.
-                    idle = on_ground and (
-                        scene in (GameScene.SPACE_CENTER, GameScene.TRACKING_STATION)
-                        or (active is not None and active in state.left))
-                    if warp and not paused and holder is None and (own(active) or idle):
-                        rate = countdown_warp_factor(alarm_ut - now, self._game.max_rails_warp(),
-                                                     reaction=2.0 * self._poll)
-                        self._game.set_rails_warp(rate)
-                        warping = rate > 0
-                    elif warping:
-                        # Someone else took over, or the player switched:
-                        # the warp is theirs from now on.
-                        warping = False
                     self._sleep(self._poll)
                     continue
                 # The alarm time has come: ask for the turn (joining the

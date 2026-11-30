@@ -1434,8 +1434,7 @@ class ConstellationDeployer:
                             label)
                 if not options.wait:
                     raise DeploymentPaused(ring_ut, label)
-            self._turn.wait_for(vessel, ring_ut, alarm_title, is_own=self._is_ours,
-                                warp=options.warp)
+            self._turn.wait_for(vessel, ring_ut, alarm_title, is_own=self._is_ours)
 
     def _our_active(self) -> str | None:
         """The active vessel, when it is one of the constellation's.

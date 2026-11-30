@@ -152,6 +152,7 @@ class TurnGame(TurnGamePort):
     is_paused: bool = False
     alarms: list[tuple[float, str]] = field(default_factory=list)
     warp: int = 0
+    warps: list[int] = field(default_factory=list)   # every warp factor set
     switches: list[str] = field(default_factory=list)
     unpauses: int = 0
     notices: list[Notice] = field(default_factory=list)
@@ -197,7 +198,9 @@ class TurnGame(TurnGamePort):
         return before - len(self.alarms)
 
     def max_rails_warp(self) -> int: return 7
-    def set_rails_warp(self, factor: int) -> None: self.warp = factor
+    def set_rails_warp(self, factor: int) -> None:
+        self.warp = factor
+        self.warps.append(factor)
     def show(self, notice: Notice) -> None: self.notices.append(notice)
 
 
@@ -215,14 +218,16 @@ def turn_for(game: TurnGame, board: MemoryTurnBoard, script: str = "ksp-satellit
                       clock=lambda: real["t"], poll=1.0)
 
 
-def test_waiting_warps_to_the_alarm_then_takes_the_game_back_from_its_pause():
+def test_waiting_leaves_the_time_alone_then_takes_the_game_back_from_its_pause():
     game = TurnGame(alarms=[(20_000.0, "Sonda: Raise apoapsis")])
     board = MemoryTurnBoard()
     turn = turn_for(game, board)
     assert turn.take("contract")
     assert turn.wait_for("Sonda", 20_000.0, "Sonda: ")
-    # It warped there; the alarm paused the game; the script, watching,
+    # No time warp: the time is the player's and the other scripts' (the
+    # player's rule). The alarm paused the game; the script, watching,
     # unpaused it, removed the alarm and holds the turn.
+    assert game.warps == []
     assert game.now >= 20_000.0 and not game.is_paused and game.unpauses == 1
     assert game.alarms == [] and game.switches == []
     assert board.state.holder.script == "ksp-satellite" and board.state.parked == ()
@@ -461,12 +466,23 @@ def test_a_job_that_would_run_into_a_parked_alarm_waits_for_that_maneuver():
     _parked_satellite(board, game, 1_800.0, next_alarm=50_000.0)
     tourism = turn_for(game, board, "ksp-tourism")
     assert tourism.make_room("Passatgers flight 1", 4_500.0)
-    # It warped to the probe's alarm from the space center, let the
-    # satellite fly its maneuver and went ahead once the probe parked
-    # again far enough.
+    # Without warping, it let the satellite fly its maneuver at its alarm
+    # and went ahead once the probe parked again far enough.
+    assert game.warps == []
     assert game.now > 1_800.0 + 120.0
     assert board.state.holder.script == "ksp-tourism"
     assert board.state.parked[0].until_ut == 50_000.0
+
+
+def test_a_launch_window_is_waited_for_on_the_ground_without_warp():
+    game = TurnGame(current_scene=GameScene.SPACE_CENTER, active=None, situation=None,
+                    alarms=[(3_000.0, "Launch of Sonda: launch window")])
+    board = MemoryTurnBoard()
+    turn = turn_for(game, board)
+    assert turn.take("satellite contract")
+    assert turn.wait_for("Launch of Sonda", 3_000.0, "Launch of Sonda: ", on_ground=True)
+    assert game.warps == [] and game.switches == [] and game.alarms == []
+    assert board.state.holder.script == "ksp-satellite" and board.state.parked == ()
 
 
 def test_a_job_that_fits_before_the_parked_alarm_goes_at_once():

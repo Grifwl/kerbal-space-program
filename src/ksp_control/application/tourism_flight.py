@@ -1058,7 +1058,7 @@ class TourismFlightDirector:
         self._rescue_port.set_alarm(alarm_ut, f"{prefix}{node.label}",
                                     f"{node.describe()}; the ksp-tourism script takes over")
         self._game.release_controls()
-        self._turn.wait_for(self._vessel, alarm_ut, prefix, warp=self._profile.warp)
+        self._turn.wait_for(self._vessel, alarm_ut, prefix)
         t = self._read_own()
         if t.ut > start + MISSED_BURN:
             self._game.remove_nodes()
